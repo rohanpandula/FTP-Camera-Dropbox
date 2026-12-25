@@ -2,7 +2,7 @@
 # Nightly FTPDropbox backup: unprotected NVMe pool -> parity-protected array.
 # Telegram alert on failure, with a best-guess cause (plain decision tree, no
 # LLM needed: the realistic failure modes are enumerable). Silent on success,
-# but stamps /var/lib/ftpdropbox-health/backup.stamp so the healthcheck can alert if
+# but stamps /mnt/user/appdata/ftpdropbox-health/backup.stamp so the healthcheck can alert if
 # backups quietly stop running.
 #
 # Install (Unraid): copy to /boot/config/scripts/, cron via
@@ -14,7 +14,7 @@ SRC="${SRC:-/mnt/nvmenetworkstorage/FTPDropbox}"
 DEST="${DEST:-/mnt/user0/Media/Photos/FTPDropbox-Backup}"
 TG_JSON="${TG_JSON:-/mnt/user/appdata/camera-sorter/telegram.json}"
 LOG="${LOG:-/var/log/ftpdropbox-backup.log}"
-STAMP="${STAMP:-/var/lib/ftpdropbox-health/backup.stamp}"
+STAMP="${STAMP:-/mnt/user/appdata/ftpdropbox-health/backup.stamp}"
 
 log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; }
 
@@ -126,10 +126,46 @@ Log: $LOG on Tower" || true
   exit 1
 }
 
-log "backup starting"
-
 [[ $(id -u) -eq 0 ]] || fail "backup must run as root"
+# Before any mkdir: an unmounted /mnt/user directory prevents Unraid mounting shares.
+mountpoint -q /mnt/user && mountpoint -q /mnt/user0 || exit 0
 prepare_stamp_storage || fail "unsafe backup stamp storage: $STAMP"
+
+# Lock the protected state directory so nightly and catch-up runs cannot overlap.
+exec 9<"${STAMP%/*}" || fail "cannot open backup state directory"
+flock -n 9 || exit 0
+STALE_SECONDS="${STALE_SECONDS:-86400}"
+SKIP_IF_UNCHANGED="${SKIP_IF_UNCHANGED:-0}"
+if [[ ${BACKUP_IF_STALE:-0} == 1 && -f "$STAMP" ]]; then
+  last_backup=$(head -c 32 -- "$STAMP")
+  if [[ "$last_backup" =~ ^[1-9][0-9]{0,10}$ ]]; then
+    age=$(( $(date +%s) - last_backup ))
+    (( age >= 0 && age < STALE_SECONDS )) && exit 0
+  fi
+fi
+
+# Spin-up-aware skip: when the last successful backup is still < STALE_SECONDS
+# old and nothing in NVMe sorted/ or quarantine/ (outside _dupes/_trash) changed
+# since $STAMP, exit cleanly without touching /mnt/user0 (keeps array spun down).
+# Leave $STAMP untouched so the once-per-STALE_SECONDS reconciliation still runs.
+if [[ "$SKIP_IF_UNCHANGED" == 1 && -f "$STAMP" && ! -L "$STAMP" ]]; then
+  last_backup=$(head -c 32 -- "$STAMP")
+  if [[ "$last_backup" =~ ^[1-9][0-9]{0,10}$ ]]; then
+    age=$(( $(date +%s) - last_backup ))
+    if (( age >= 0 && age < STALE_SECONDS )) \
+      && safe_existing_dir "$SRC/sorted" \
+      && safe_existing_dir "$SRC/quarantine"; then
+      changed=$(find "$SRC/sorted" "$SRC/quarantine" \
+        \( -path "$SRC/quarantine/_dupes" -o -path "$SRC/quarantine/_trash" \) -prune -o \
+        -type f -cnewer "$STAMP" -print -quit 2>/dev/null || true)
+      if [[ -z "$changed" ]]; then
+        log "OK — unchanged since last backup (skipped array wakeup)"
+        exit 0
+      fi
+    fi
+  fi
+fi
+log "backup starting"
 
 # --- Preflight, each check doubles as the failure guess ---
 SORTED_PATH="$SRC/sorted"
@@ -184,6 +220,7 @@ if [[ $rc -eq 0 ]]; then
   verify_backup_paths || fail "a source or destination path changed during backup; backup stamp was not refreshed"
   quarantine_out=$(rsync -a --stats \
     --exclude '.tmp.*' --exclude '.raw-validate-tmp/' --exclude '.notify-queue*' \
+    --exclude '/_dupes/' --exclude '/_trash/' \
     -- "$QUARANTINE_REF/" "$DEST_QUARANTINE_REF/" 2>&1)
   rc=$?
   out+=$'\n'"$quarantine_out"

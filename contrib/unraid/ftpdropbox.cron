@@ -1,8 +1,11 @@
 # FTPDropbox pipeline — installed at /boot/config/plugins/dynamix/ftpdropbox.cron
-# Nightly backup to the parity-protected array at 03:30
-30 3 * * * bash /boot/config/scripts/ftpdropbox-backup.sh &>/dev/null
+# Backup NVMe -> parity array every 6 hours (aligned with Media backups; skips array wakeup when unchanged)
+15 3,9,15,21 * * * SKIP_IF_UNCHANGED=1 bash /boot/config/scripts/ftpdropbox-backup.sh &>/dev/null
+# Catch up a missed backup after downtime; fresh backups are skipped.
+17 * * * * BACKUP_IF_STALE=1 SKIP_IF_UNCHANGED=1 bash /boot/config/scripts/ftpdropbox-backup.sh &>/dev/null
+# Verified space- and age-aware NVMe offload (>30d or >=80% NVMe -> <72%, keeping >=3d hot; skips array wakeup when idle)
+30 3,9,15,21 * * * bash /boot/config/scripts/ftpdropbox-offload.sh &>/dev/null
 # Pipeline healthcheck every 5 minutes (alerts on state change only)
-*/5 * * * * bash /boot/config/scripts/ftpdropbox-healthcheck.sh &>/dev/null
+*/5 * * * * REQUIRE_FRAMEIO=1 bash /boot/config/scripts/ftpdropbox-healthcheck.sh &>/dev/null
 # Auto-heal wrong-ownership drops in incoming every 2 minutes (silent unless it fixes something)
-# Prefix with SORTER_UID=<PUID> SORTER_GID=<PGID> when not using 99:100.
 */2 * * * * bash /boot/config/scripts/ftpdropbox-fixperms.sh &>/dev/null

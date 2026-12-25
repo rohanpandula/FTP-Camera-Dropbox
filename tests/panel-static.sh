@@ -7,40 +7,40 @@ sed -n '/<script>/,/<\/script>/p' "$panel" | sed '1d;$d' | node --check --input-
 
 python3 - "$panel" <<'PY'
 from pathlib import Path
+import re
 import sys
 
 html = Path(sys.argv[1]).read_text()
 
 required = (
-    '["now", "Now"]',
-    '["library", "Library"]',
-    '["attention", "Attention"]',
-    '["automations", "Automations"]',
-    'overview: "now"',
-    'folders: "library"',
-    'quarantine: "attention"',
-    'rules: "automations"',
-    'decisions: "attention"',
-    'switches: "automations"',
     'const esc = value =>',
     'data-armed="0"',
     'data-quarantine="prune_verified"',
     'prune_verified',
     '/api/status',
+    '/api/recent',
     '/api/library',
     '/api/quarantine',
-    '/api/decisions',
-    '/api/config',
+    '/api/quarantine/action',
 )
 
 for marker in required:
     assert marker in html, f"missing panel contract: {marker}"
 
-import re
+forbidden = (
+    '["automations", "Automations"]',
+    '/api/config',
+    '/api/decisions',
+    '/api/thumb',
+    'big-shoulders',
+    'archival-paper',
+)
+
+for marker in forbidden:
+    assert marker not in html, f"unexpected legacy UI marker: {marker}"
 
 assert re.search(r"\son[a-z]+\s*=", html) is None, "use delegated handlers, not inline events"
-assert "style=" not in html, "keep presentation in the design system"
-assert html.count("f=${encodeURIComponent(") >= 2, "thumb URLs must encodeURIComponent the rel path"
+assert "style=" not in html, "keep presentation in CSS, not inline style attributes"
 PY
 
 echo "panel static checks passed"

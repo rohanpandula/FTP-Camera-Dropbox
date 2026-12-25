@@ -447,6 +447,12 @@ services:
       RECONCILE_MAX_PAGES: ${RECONCILE_MAX_PAGES:-1000}
       RECONCILE_MAX_ITEMS: ${RECONCILE_MAX_ITEMS:-100000}
       RECONCILE_MAX_SECONDS: ${RECONCILE_MAX_SECONDS:-300}
+      # Walk Cloud_Devices -> newest N capture-date folders so missed webhooks
+      # on a new shooting day are discovered without polling dead folders.
+      FRAMEIO_C2C_ROOT_FOLDER_ID: ${FRAMEIO_C2C_ROOT_FOLDER_ID:-}
+      RECONCILE_RECENT_DATES: ${RECONCILE_RECENT_DATES:-3}
+      # Suppress transient Frame.io 403/502 Telegram alerts until N consecutive sweeps fail.
+      RECONCILE_ALERT_AFTER_FAILURES: ${RECONCILE_ALERT_AFTER_FAILURES:-3}
       DOWNLOAD_TMP_STALE_SECONDS: ${DOWNLOAD_TMP_STALE_SECONDS:-3600}
       FRAMEIO_C2C_FOLDER_ID: ${FRAMEIO_C2C_FOLDER_ID:-}
       FRAMEIO_C2C_ACCOUNT_ID: ${FRAMEIO_C2C_ACCOUNT_ID:-}

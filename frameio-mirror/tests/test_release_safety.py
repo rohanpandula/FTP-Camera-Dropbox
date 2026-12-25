@@ -1288,9 +1288,9 @@ class FrameioReleaseSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             admitted,
             [
-                ["asset-a", "asset-b"],
-                ["asset-c", "asset-d"],
-                ["asset-e", "asset-a"],
+                ["asset-a", "asset-b", "asset-c", "asset-d", "asset-e"],
+                ["asset-c", "asset-d", "asset-e", "asset-a", "asset-b"],
+                ["asset-e", "asset-a", "asset-b", "asset-c", "asset-d"],
             ],
         )
 

@@ -61,7 +61,8 @@ du() {
   fi
   command du "$@"
 }
-export -f rsync df du
+mountpoint() { [[ ${FAKE_UNMOUNTED:-} != "$2" ]]; }
+export -f rsync df du mountpoint
 
 new_case() {
   CASE_DIR=$(mktemp -d /tmp/backup-test.XXXXXX)
@@ -80,11 +81,34 @@ run_backup() {
     bash /repo/contrib/unraid/ftpdropbox-backup.sh
 }
 
+for unmounted in /mnt/user /mnt/user0; do
+  new_case
+  rmdir "$CASE_DIR/state"
+  run_backup FAKE_UNMOUNTED="$unmounted"
+  [[ ! -e "$CASE_DIR/state" && ! -e "$CASE_DIR/backup.log" ]]
+done
+echo "PASS: stopped array never creates stamp storage or starts a backup"
+
 new_case
 run_backup
 [[ $(stat -c '%u:%g:%a:%h' "$CASE_DIR/state/backup.stamp") == 0:0:600:1 ]]
 grep -Eq '^[0-9]+$' "$CASE_DIR/state/backup.stamp"
 echo "PASS: successful backup writes a protected stamp"
+
+run_backup BACKUP_IF_STALE=1 FAKE_RSYNC_RC=23
+[[ $(grep -c 'OK' "$CASE_DIR/backup.log") == 1 ]]
+printf '1\n' > "$CASE_DIR/state/backup.stamp"
+run_backup BACKUP_IF_STALE=1
+[[ $(grep -c 'OK' "$CASE_DIR/backup.log") == 2 ]]
+echo "PASS: catch-up skips a fresh backup and runs an overdue backup"
+
+(
+  exec 9<"$CASE_DIR/state"
+  flock -n 9
+  run_backup FAKE_RSYNC_RC=23
+)
+[[ $(grep -c 'OK' "$CASE_DIR/backup.log") == 2 ]]
+echo "PASS: overlapping backup is skipped"
 
 new_case
 run_backup FAKE_LOW_SPACE=1
@@ -188,5 +212,40 @@ if run_backup; then
 fi
 grep -qx 'do not overwrite' "$CASE_DIR/victim"
 echo "PASS: unsafe backup stamp symlink is rejected"
+
+new_case
+run_backup STAMP=
+[[ $(stat -c '%u:%g:%a:%h' /mnt/user/appdata/ftpdropbox-health/backup.stamp) == 0:0:600:1 ]]
+# Simulate loss of Unraid RAM state in this isolated test container.
+rm -rf /var/lib/ftpdropbox-health
+printf '{"bot_token":"test-token","chat_id":-123456}\n' > "$CASE_DIR/tg.json"
+env PATH="/repo/tests/fixtures/healthcheck:$PATH" \
+  STATE="$CASE_DIR/state/health.state" BACKUP_STAMP= \
+  CAMERA_INCOMING="$CASE_DIR/source" TG_JSON="$CASE_DIR/tg.json" \
+  FAKE_CURL_LOG="$CASE_DIR/curl.log" \
+  bash /repo/contrib/unraid/ftpdropbox-healthcheck.sh
+[[ ! -e "$CASE_DIR/state/health.state" ]]
+[[ ! -e "$CASE_DIR/curl.log" ]]
+echo "PASS: default backup stamp survives lost RAM state and is read by healthcheck"
+
+new_case
+printf 'photo\n' > "$CASE_DIR/source/sorted/a.arw"
+# Stamp newer than source files -> SKIP_IF_UNCHANGED=1 skips rsync and leaves stamp untouched
+future_ts=$(( $(date +%s) - 60 ))
+touch -d "@$future_ts" "$CASE_DIR/source/sorted/a.arw"
+sleep 1
+now_ts=$(date +%s)
+printf '%s\n' "$now_ts" > "$CASE_DIR/state/backup.stamp"
+chmod 0600 "$CASE_DIR/state/backup.stamp"
+touch -d "@$now_ts" "$CASE_DIR/state/backup.stamp"
+run_backup SKIP_IF_UNCHANGED=1 FAKE_RSYNC_RC=23
+grep -q 'skipped array wakeup' "$CASE_DIR/backup.log"
+grep -qx "$now_ts" "$CASE_DIR/state/backup.stamp"
+# Newly added file triggers rsync
+sleep 1
+printf 'new-photo\n' > "$CASE_DIR/source/sorted/b.arw"
+run_backup SKIP_IF_UNCHANGED=1
+grep -q 'files transferred:' "$CASE_DIR/backup.log"
+echo "PASS: SKIP_IF_UNCHANGED skips array wakeup when idle and runs on new files"
 
 echo "All Unraid backup tests passed."

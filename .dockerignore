@@ -1,3 +1,8 @@
 **
 !Dockerfile
+!raw-validate.c
+!heif-validate.c
+!exiftool-pool
+!exiftool-client.c
+!sort-move.c
 !sort.sh

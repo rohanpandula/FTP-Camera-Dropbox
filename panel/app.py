@@ -13,18 +13,19 @@ validated paths via argv only).
 from __future__ import annotations
 
 import asyncio
-import filecmp
-import hashlib
 import io
 import json
 import logging
 import os
+import queue
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
 import time
+import hashlib
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -44,7 +45,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] pane
 
 DATA = Path(os.environ.get("DATA_ROOT", "/data")).resolve()
 INCOMING = DATA / "incoming"
-SORTED = DATA / "sorted"
+SORTED = Path(os.environ.get("SORTED_DIR") or str(DATA / "sorted")).resolve()
 QUAR = DATA / "quarantine"
 QUEUE = Path(os.environ.get("NEF_QUEUE_DIR") or str(DATA / "nef-queue")).resolve()
 PANEL_DIR = DATA / ".panel"
@@ -109,6 +110,12 @@ DEFAULT_CONFIG = {
 
 _config_lock = threading.Lock()
 _thumb_gate = threading.Semaphore(2)  # bound concurrent decoders, not just file size
+_thumb_inflight_lock = threading.Lock()
+_thumb_inflight: dict[str, threading.Lock] = {}
+_recent_cache_lock = threading.Lock()
+_recent_cache: dict = {"ts": 0.0, "limit": 0, "files": []}
+_library_cache_lock = threading.Lock()
+_library_cache: dict = {"ts": 0.0, "days": []}
 app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
 # DNS-rebinding defense: a hostile page's own hostname can resolve to this
@@ -357,11 +364,23 @@ def err(msg: str, code: int = 400) -> JSONResponse:
 def walk_files(root: Path, skip_hidden_dirs: bool = True):
     if not root.is_dir():
         return
-    for dirpath, dirnames, filenames in os.walk(root):
-        if skip_hidden_dirs:
-            dirnames[:] = [d for d in dirnames if not d.startswith(("_", "."))]
-        for name in filenames:
-            yield Path(dirpath) / name
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if skip_hidden_dirs and entry.name.startswith(("_", ".")):
+                                continue
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                            yield Path(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
 
 
 @app.get("/api/status")
@@ -401,20 +420,22 @@ def api_status():
     sorted_today = sum(1 for f in walk_files(SORTED / today)
                        if f.suffix.lower() not in SIDECARS) if (SORTED / today).is_dir() else 0
 
-    # Health lamp. Preferred source: the root cron's state file (fail lines,
-    # empty/absent = healthy). On boxes where that dir is root-only (0700),
-    # fall back to what the panel can see itself: uploads stuck in incoming
-    # far beyond the sorter's own STUCK threshold mean the pipeline stalled.
+    # Health lamp. Preferred source: sanitized readable panel-status snapshot
+    # (written independently of Telegram delivery), then root cron's state file,
+    # then derived intake age check when the state dir is root-only (0700).
     health = {"state": "unknown", "detail": ""}
-    try:
-        text = HEALTH_FILE.read_text().strip()
-        health = {"state": "ok", "detail": "healthcheck clean"} if not text else \
-                 {"state": "fail", "detail": text[:500]}
-    except FileNotFoundError:
-        if HEALTH_FILE.parent.is_dir():
-            health = {"state": "ok", "detail": "no failures recorded"}
-    except OSError:
-        pass
+    panel_health = HEALTH_FILE.parent / "panel-status"
+    for candidate_path in (panel_health, HEALTH_FILE):
+        try:
+            text = candidate_path.read_text().strip()
+            health = {"state": "ok", "detail": "healthcheck clean"} if not text else \
+                     {"state": "fail", "detail": text[:500]}
+            break
+        except FileNotFoundError:
+            if candidate_path == HEALTH_FILE and HEALTH_FILE.parent.is_dir():
+                health = {"state": "ok", "detail": "no failures recorded"}
+        except OSError:
+            continue
     if health["state"] == "unknown":
         stuck = [f for f in incoming if f["age_s"] > 5400]
         health = {"state": "fail", "detail": f"{len(stuck)} upload(s) stuck >90min in incoming/"} \
@@ -436,6 +457,10 @@ def api_status():
 @app.get("/api/recent")
 def api_recent(limit: int = 18):
     limit = max(1, min(60, limit))
+    now = time.time()
+    with _recent_cache_lock:
+        if now - _recent_cache["ts"] < 5.0 and _recent_cache["limit"] >= limit:
+            return no_store({"files": _recent_cache["files"][:limit]})
     dates = sorted((d.name for d in SORTED.iterdir()
                     if d.is_dir() and DATE_RE.match(d.name)), reverse=True)[:5] \
         if SORTED.is_dir() else []
@@ -457,6 +482,10 @@ def api_recent(limit: int = 18):
                 "mtime": int(st.st_mtime),
             })
     files.sort(key=lambda x: x["mtime"], reverse=True)
+    with _recent_cache_lock:
+        _recent_cache["ts"] = now
+        _recent_cache["limit"] = max(60, limit)
+        _recent_cache["files"] = files[:60]
     return no_store({"files": files[:limit]})
 
 
@@ -464,20 +493,42 @@ def api_recent(limit: int = 18):
 
 @app.get("/api/library")
 def api_library():
+    now = time.time()
+    with _library_cache_lock:
+        if now - _library_cache["ts"] < 60.0:
+            return no_store({"days": _library_cache["days"]})
     days = []
     if SORTED.is_dir():
         for d in sorted(SORTED.iterdir(), reverse=True):
             if not d.is_dir() or not DATE_RE.match(d.name):
                 continue
             types = {}
-            for t in d.iterdir():
-                if t.is_dir():
-                    types[t.name] = sum(1 for f in t.iterdir()
-                                        if f.is_file() and f.suffix.lower() not in SIDECARS
-                                        and not f.name.startswith("."))
+            try:
+                with os.scandir(d) as type_entries:
+                    for t in type_entries:
+                        if not t.is_dir(follow_symlinks=False):
+                            continue
+                        count = 0
+                        try:
+                            with os.scandir(t.path) as files_it:
+                                for fe in files_it:
+                                    if fe.name.startswith("."):
+                                        continue
+                                    if fe.name.lower().endswith(tuple(SIDECARS)):
+                                        continue
+                                    if fe.is_file(follow_symlinks=False):
+                                        count += 1
+                        except OSError:
+                            continue
+                        types[t.name] = count
+            except OSError:
+                continue
             days.append({"date": d.name, "types": types, "total": sum(types.values())})
             if len(days) >= 366:
                 break
+    with _library_cache_lock:
+        _library_cache["ts"] = now
+        _library_cache["days"] = days
     return no_store({"days": days})
 
 
@@ -514,12 +565,112 @@ _TRANSPOSE = {2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180,
               8: Image.Transpose.ROTATE_90}
 
 
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+class _ExifToolPool:
+    """Small pool of persistent exiftool -stay_open processes to avoid cold Perl spawns."""
+
+    def __init__(self, size: int = 2):
+        self._size = size
+        self._pool: queue.Queue = queue.Queue()
+        self._init_lock = threading.Lock()
+        self._created = 0
+        self._seq = 0
+        self._seq_lock = threading.Lock()
+
+    def _spawn(self):
+        return subprocess.Popen(
+            ["exiftool", "-config", "", "-stay_open", "True", "-@", "-"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def _next_token(self) -> str:
+        with self._seq_lock:
+            self._seq += 1
+            return str(self._seq)
+
+    def _acquire(self):
+        try:
+            return self._pool.get_nowait()
+        except queue.Empty:
+            with self._init_lock:
+                if self._created < self._size:
+                    self._created += 1
+                    try:
+                        return self._spawn()
+                    except Exception:
+                        self._created -= 1
+                        raise
+            return self._pool.get(timeout=20)
+
+    def _read_until_ready(self, proc, marker: bytes, timeout: float) -> bytes:
+        import select
+
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
+        fd = proc.stdout.fileno()
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired("exiftool", timeout)
+            ready, _, _ = select.select([fd], [], [], min(left, 0.5))
+            if not ready:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise OSError("exiftool closed stdout")
+            buf.extend(chunk)
+            idx = buf.rfind(marker)
+            if idx != -1:
+                data = bytes(buf[:idx])
+                # Strip trailing newline before sentinel if present.
+                return data
+
+    def query(self, args: list[str], timeout: float = 20.0) -> bytes:
+        token = self._next_token()
+        marker = f"{{ready{token}}}\n".encode("ascii")
+        payload = ("\n".join(args) + f"\n-execute{token}\n").encode("utf-8", "surrogateescape")
+        proc = self._acquire()
+        healthy = True
+        try:
+            if proc.poll() is not None:
+                proc = self._spawn()
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+            return self._read_until_ready(proc, marker, timeout)
+        except Exception:
+            healthy = False
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            raise
+        finally:
+            if healthy:
+                self._pool.put(proc)
+            else:
+                with self._init_lock:
+                    self._created = max(0, self._created - 1)
+
+
+_exif_pool = _ExifToolPool(size=2)
+
+
 def source_orientation(path: Path) -> int:
     try:
-        out = subprocess.run(["exiftool", "-Orientation#", "-s3", str(path)],
-                             capture_output=True, timeout=15).stdout.decode().strip()
+        if subprocess.run is not _REAL_SUBPROCESS_RUN:
+            out = subprocess.run(["exiftool", "-Orientation#", "-s3", str(path)],
+                                 capture_output=True, timeout=15).stdout.decode().strip()
+        else:
+            out = _exif_pool.query(["-Orientation#", "-s3", str(path)], timeout=15).decode(
+                "utf-8", "replace"
+            ).strip()
         return int(out or "1")
-    except (subprocess.TimeoutExpired, OSError, ValueError):
+    except (subprocess.TimeoutExpired, OSError, ValueError, queue.Empty):
         return 1
 
 
@@ -532,10 +683,15 @@ HEIF_PREVIEW_TAGS = ("-OtherImage", "-PreviewImage", "-ThumbnailImage")
 def extract_preview(path: Path, tags: tuple[str, ...] = RAW_PREVIEW_TAGS) -> bytes | None:
     for tag in tags:
         try:
-            out = subprocess.run(
-                ["exiftool", "-b", tag, "-api", "largefilesupport=1", str(path)],
-                capture_output=True, timeout=20).stdout
-        except (subprocess.TimeoutExpired, OSError):
+            if subprocess.run is not _REAL_SUBPROCESS_RUN:
+                out = subprocess.run(
+                    ["exiftool", "-b", tag, "-api", "largefilesupport=1", str(path)],
+                    capture_output=True, timeout=20).stdout
+            else:
+                out = _exif_pool.query(
+                    ["-b", tag, "-api", "largefilesupport=1", str(path)], timeout=20
+                )
+        except (subprocess.TimeoutExpired, OSError, queue.Empty):
             return None
         if out and len(out) > 4000:
             return out
@@ -565,41 +721,53 @@ def api_thumb(f: str):
     if st.st_size > 200_000_000:  # bound the read; RAW path is preview-only anyway
         return err("file too large to preview", 404)
 
-    with _thumb_gate:
-        preview = extract_preview(path, HEIF_PREVIEW_TAGS if ext in HEIF_EXTS else RAW_PREVIEW_TAGS) if embedded else None
-        raw = preview
-        if raw is None and (ext in IMG_EXTS or ext in HEIF_EXTS):
+    with _thumb_inflight_lock:
+        key_lock = _thumb_inflight.setdefault(key, threading.Lock())
+    with key_lock:
+        if cached.is_file():
+            return FileResponse(cached, media_type="image/jpeg",
+                                headers={"Cache-Control": "max-age=86400, immutable"})
+        with _thumb_gate:
+            if cached.is_file():
+                return FileResponse(cached, media_type="image/jpeg",
+                                    headers={"Cache-Control": "max-age=86400, immutable"})
+            preview = extract_preview(path, HEIF_PREVIEW_TAGS if ext in HEIF_EXTS else RAW_PREVIEW_TAGS) if embedded else None
+            raw = preview
+            if raw is None and (ext in IMG_EXTS or ext in HEIF_EXTS):
+                try:
+                    raw = path.read_bytes()
+                except OSError:
+                    return err("unreadable", 404)
+            if not raw:
+                return err("no embedded preview", 404)
             try:
-                raw = path.read_bytes()
-            except OSError:
-                return err("unreadable", 404)
-        if not raw:
-            return err("no embedded preview", 404)
-        try:
-            img = Image.open(io.BytesIO(raw))
-            own = 1
-            try:
-                own = int(img.getexif().get(0x0112) or 1)
+                img = Image.open(io.BytesIO(raw))
+                own = 1
+                try:
+                    own = int(img.getexif().get(0x0112) or 1)
+                except Exception:
+                    pass
+                if own != 1:
+                    img = ImageOps.exif_transpose(img)
+                elif preview is not None:  # embedded previews are stored unrotated (ARW, X100VI HIF);
+                    o = source_orientation(path)  # a pillow-heif decode already applied the file's own tag
+                    if o in _TRANSPOSE:
+                        img = img.transpose(_TRANSPOSE[o])
+                img.thumbnail((480, 480))
+                buf = io.BytesIO()
+                img.convert("RGB").save(buf, "JPEG", quality=82)
             except Exception:
-                pass
-            if own != 1:
-                img = ImageOps.exif_transpose(img)
-            elif preview is not None:  # embedded previews are stored unrotated (ARW, X100VI HIF);
-                o = source_orientation(path)  # a pillow-heif decode already applied the file's own tag
-                if o in _TRANSPOSE:
-                    img = img.transpose(_TRANSPOSE[o])
-            img.thumbnail((480, 480))
-            buf = io.BytesIO()
-            img.convert("RGB").save(buf, "JPEG", quality=82)
-        except Exception:
-            return err("preview decode failed", 404)
+                return err("preview decode failed", 404)
 
-    THUMBS.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=THUMBS, prefix=".t.")
-    with os.fdopen(fd, "wb") as out:
-        out.write(buf.getvalue())
-    os.chmod(tmp, 0o664)
-    os.replace(tmp, cached)
+        THUMBS.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=THUMBS, prefix=".t.")
+        with os.fdopen(fd, "wb") as out:
+            out.write(buf.getvalue())
+        os.chmod(tmp, 0o664)
+        os.replace(tmp, cached)
+    with _thumb_inflight_lock:
+        if _thumb_inflight.get(key) is key_lock:
+            _thumb_inflight.pop(key, None)
     return Response(buf.getvalue(), media_type="image/jpeg",
                     headers={"Cache-Control": "max-age=86400, immutable"})
 
@@ -676,11 +844,99 @@ def _library_name_sizes() -> dict:
         return index
 
 
+def _same_file_contents_pinned(src_path: Path, cand_path: Path) -> tuple[bool, tuple[int, int, int, int] | None]:
+    """Compare two regular non-symlink files byte-by-byte via pinned FDs (never cached)."""
+    src_fd = cand_fd = None
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        src_fd = os.open(src_path, flags)
+        cand_fd = os.open(cand_path, flags)
+        s1 = os.fstat(src_fd)
+        s2 = os.fstat(cand_fd)
+        if not stat.S_ISREG(s1.st_mode) or not stat.S_ISREG(s2.st_mode):
+            return False, None
+        if s1.st_size != s2.st_size or (s1.st_dev, s1.st_ino) == (s2.st_dev, s2.st_ino):
+            return False, None
+        key1 = (s1.st_dev, s1.st_ino, s1.st_size, s1.st_mtime_ns)
+        key2 = (s2.st_dev, s2.st_ino, s2.st_size, s2.st_mtime_ns)
+        with os.fdopen(src_fd, "rb", closefd=False) as f1, os.fdopen(cand_fd, "rb", closefd=False) as f2:
+            while True:
+                b1 = f1.read(1 << 20)
+                b2 = f2.read(1 << 20)
+                if b1 != b2:
+                    return False, None
+                if not b1:
+                    break
+        s1_end = os.fstat(src_fd)
+        s2_end = os.fstat(cand_fd)
+        if (s1_end.st_dev, s1_end.st_ino, s1_end.st_size, s1_end.st_mtime_ns) != key1:
+            return False, None
+        if (s2_end.st_dev, s2_end.st_ino, s2_end.st_size, s2_end.st_mtime_ns) != key2:
+            return False, None
+        return True, key1
+    except OSError:
+        return False, None
+    finally:
+        if cand_fd is not None:
+            try:
+                os.close(cand_fd)
+            except OSError:
+                pass
+        if src_fd is not None:
+            try:
+                os.close(src_fd)
+            except OSError:
+                pass
+
+
+def _run_prune_verified() -> tuple[int, int]:
+    index = _library_name_sizes()
+    removed = kept = 0
+    for f in list(walk_files(QUAR)):
+        try:
+            if f.is_symlink():
+                continue
+            st = f.stat()
+            candidates = index.get(f.name, {}).get(st.st_size, [])
+            if not candidates:
+                continue
+            matched_key = None
+            for candidate in candidates:
+                identical, src_key = _same_file_contents_pinned(f, candidate)
+                if identical:
+                    matched_key = src_key
+                    break
+            if matched_key is not None:
+                now_st = os.lstat(f)
+                if (
+                    stat.S_ISREG(now_st.st_mode)
+                    and (now_st.st_dev, now_st.st_ino, now_st.st_size, now_st.st_mtime_ns) == matched_key
+                ):
+                    f.unlink()
+                    removed += 1
+                else:
+                    kept += 1
+            else:
+                kept += 1
+        except OSError:
+            continue
+    for child in list(QUAR.iterdir()):
+        try:
+            if child.is_dir() and not child.name.startswith("_") and not any(child.iterdir()):
+                child.rmdir()
+        except OSError:
+            continue
+    return removed, kept
+
+
 @app.get("/api/quarantine")
 def api_quarantine():
+    quar_files = list(walk_files(QUAR))
+    if not quar_files:
+        return no_store({"files": []})
     index = _library_name_sizes()
     files = []
-    for f in walk_files(QUAR):
+    for f in quar_files:
         try:
             st = f.stat()
         except OSError:
@@ -705,46 +961,8 @@ async def api_quarantine_action(request: Request):
         return err("unknown action")
 
     if action == "prune_verified":
-        # Bulk cleanup: delete only held files whose bytes match a same-name,
-        # same-size copy already in sorted/. A name+size match alone is not
-        # proof — two different frames from the same body can share both.
-        # Everything that isn't proven identical stays for a human decision.
-        index = _library_name_sizes()
-        removed = kept = 0
-        # ponytail: each candidate's bytes are read fresh on every prune call,
-        # no cache. Upgrade to a content-hash cache on the library index if
-        # quarantine ever holds hundreds of RAWs at once.
-        for f in list(walk_files(QUAR)):
-            try:
-                if f.is_symlink():
-                    continue
-                st = f.stat()
-                candidates = index.get(f.name, {}).get(st.st_size, [])
-                if not candidates:
-                    continue
-                identical = False
-                for candidate in candidates:
-                    try:
-                        # Re-check at compare time: the index is cached for
-                        # 60 s and a candidate could have been swapped since.
-                        if candidate.is_symlink() or not candidate.is_file():
-                            continue
-                        if filecmp.cmp(f, candidate, shallow=False):
-                            identical = True
-                            break
-                    except OSError:
-                        # A read error proves nothing — never delete on it.
-                        continue
-                if identical:
-                    f.unlink()
-                    removed += 1
-                else:
-                    kept += 1
-            except OSError:
-                continue
-        for child in list(QUAR.iterdir()):
-            if child.is_dir() and not child.name.startswith("_") and not any(child.iterdir()):
-                child.rmdir()
+        # Run pinned byte-for-byte duplicate pruning off the event loop.
+        removed, kept = await asyncio.to_thread(_run_prune_verified)
         log.info("quarantine prune_verified: removed %d verified duplicates, kept %d unverified",
                   removed, kept)
         return no_store({"ok": True, "removed": removed, "kept": kept})

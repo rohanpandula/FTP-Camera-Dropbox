@@ -973,7 +973,7 @@ class FrameioSafetyTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await self._drain_job_queue()
             self.assertEqual(listing.calls, 21)
-            self.assertEqual(process.await_count, app.CFG["frameio_workers"])
+            self.assertEqual(process.await_count, 21)
 
     async def test_expired_persisted_cursor_resets_to_full_listing(self):
         with tempfile.TemporaryDirectory() as directory:

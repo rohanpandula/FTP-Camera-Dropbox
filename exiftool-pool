@@ -1,0 +1,321 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use IO::Select;
+use IO::Socket::UNIX;
+use Socket qw(SOMAXCONN);
+use POSIX qw(WNOHANG SIGTERM SIGINT SIGPIPE);
+use IPC::Open3;
+use Symbol qw(gensym);
+use Fcntl qw(O_NONBLOCK F_GETFL F_SETFL);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
+
+my ($sock_path, $workers, $parent_pid) = @ARGV;
+die "usage: exiftool-pool <sock_path> <workers> [parent_pid]\n"
+  unless defined $sock_path && length($sock_path) && defined $workers;
+
+$workers = int($workers);
+$workers = 1 if $workers < 1;
+$workers = 16 if $workers > 16;
+$parent_pid = defined($parent_pid) ? int($parent_pid) : 0;
+
+$SIG{PIPE} = 'IGNORE';
+
+unlink $sock_path if -e $sock_path || -l $sock_path;
+
+my $old_umask = umask(0177);
+my $server = IO::Socket::UNIX->new(
+    Type   => SOCK_STREAM,
+    Local  => $sock_path,
+    Listen => SOMAXCONN,
+) or die "exiftool-pool: cannot bind $sock_path: $!\n";
+umask($old_umask);
+chmod 0600, $sock_path or warn "exiftool-pool: chmod 0600 failed: $!\n";
+
+my %children;
+my $stopping = 0;
+
+sub stop_parent {
+    $stopping = 1;
+}
+$SIG{TERM} = \&stop_parent;
+$SIG{INT}  = \&stop_parent;
+
+sub set_nonblock {
+    my ($fh) = @_;
+    my $flags = fcntl($fh, F_GETFL, 0);
+    return unless defined $flags;
+    fcntl($fh, F_SETFL, $flags | O_NONBLOCK);
+}
+
+sub read_exact {
+    my ($fh, $len) = @_;
+    my $buf = '';
+    while (length($buf) < $len) {
+        my $n = sysread($fh, $buf, $len - length($buf), length($buf));
+        return undef unless defined $n;
+        return undef if $n == 0;
+    }
+    return $buf;
+}
+
+sub write_all {
+    my ($fh, $data) = @_;
+    my $len = length($data);
+    my $off = 0;
+    while ($off < $len) {
+        my $n = syswrite($fh, $data, $len - $off, $off);
+        return 0 unless defined $n;
+        $off += $n;
+    }
+    return 1;
+}
+
+sub run_worker {
+    my $et_pid = 0;
+    my ($et_in, $et_out, $et_err);
+    my $et_out_buf = '';
+    my $seq = 0;
+    my $worker_stop = 0;
+
+    local $SIG{TERM} = sub { $worker_stop = 1; };
+    local $SIG{INT}  = sub { $worker_stop = 1; };
+    local $SIG{PIPE} = 'IGNORE';
+
+    my $kill_et = sub {
+        if ($et_pid) {
+            kill('KILL', $et_pid);
+            waitpid($et_pid, 0);
+            $et_pid = 0;
+        }
+        close($et_in)  if defined $et_in;
+        close($et_out) if defined $et_out;
+        close($et_err) if defined $et_err;
+        undef $et_in;
+        undef $et_out;
+        undef $et_err;
+        $et_out_buf = '';
+    };
+
+    my $ensure_et = sub {
+        if ($et_pid && kill(0, $et_pid)) {
+            return 1;
+        }
+        $kill_et->();
+        $et_err = gensym;
+        eval {
+            $et_pid = open3($et_in, $et_out, $et_err,
+                '/usr/bin/exiftool', '-config', '', '-stay_open', 'True', '-@', '-');
+        };
+        if ($@ || !$et_pid) {
+            $et_pid = 0;
+            return 0;
+        }
+        binmode($et_in);
+        binmode($et_out);
+        binmode($et_err);
+        set_nonblock($et_out);
+        set_nonblock($et_err);
+        $et_out_buf = '';
+        return 1;
+    };
+
+    my $drain_stderr = sub {
+        my $err_data = '';
+        return '' unless defined $et_err;
+        while (1) {
+            my $chunk = '';
+            my $n = sysread($et_err, $chunk, 16384);
+            last if !defined($n) || $n == 0;
+            $err_data .= $chunk;
+        }
+        return $err_data;
+    };
+
+    my $accept_sel = IO::Select->new($server);
+
+    while (!$worker_stop) {
+        my @ready = $accept_sel->can_read(1.0);
+        next unless @ready;
+        my $client = $server->accept();
+        next unless defined $client;
+        binmode($client);
+
+        my $rc = 1;
+        my $out = '';
+        my $err = '';
+
+        eval {
+            my $hdr = read_exact($client, 12);
+            die "short header\n" unless defined $hdr;
+            my ($timeout_sec, $flags, $payload_len) = unpack('NNN', $hdr);
+            if ($timeout_sec < 1 || $timeout_sec > 300) {
+                $rc = 2;
+                die "bad timeout\n";
+            }
+            if ($payload_len < 1 || $payload_len > 65536) {
+                $rc = 2;
+                die "bad payload_len\n";
+            }
+            my $payload = read_exact($client, $payload_len);
+            die "short payload\n" unless defined $payload;
+
+            my @args = split(/\0/, $payload, -1);
+            pop @args if @args && $args[-1] eq '';
+            if (!@args) {
+                $rc = 2;
+                die "empty args\n";
+            }
+            for my $a (@args) {
+                if ($a =~ /[\r\n]/) {
+                    $rc = 2;
+                    die "control char in arg\n";
+                }
+                if ($a =~ /^-(?:stay_open|execute|config|@)(?:$|=)/i) {
+                    $rc = 2;
+                    die "forbidden arg\n";
+                }
+            }
+
+            if (!$ensure_et->()) {
+                $rc = 125;
+                die "exiftool spawn failed\n";
+            }
+
+            # Discard any stale stderr bytes from a prior command.
+            $drain_stderr->();
+
+            $seq++;
+            my $sentinel = "{ready$seq}";
+            my $cmd = join("\n", @args) . "\n-execute$seq\n";
+            if (!write_all($et_in, $cmd)) {
+                $kill_et->();
+                $rc = 125;
+                die "exiftool write failed\n";
+            }
+
+            my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout_sec;
+            my $sel = IO::Select->new($et_out, $et_err);
+            my $done = 0;
+
+            while (1) {
+                # Check if sentinel already arrived in buffer.
+                if ((my $pos = index($et_out_buf, $sentinel)) >= 0) {
+                    $out = substr($et_out_buf, 0, $pos);
+                    # Consume sentinel and trailing newline(s).
+                    my $after = $pos + length($sentinel);
+                    while ($after < length($et_out_buf)) {
+                        my $ch = substr($et_out_buf, $after, 1);
+                        last unless $ch eq "\n" || $ch eq "\r";
+                        $after++;
+                    }
+                    $et_out_buf = substr($et_out_buf, $after);
+                    $done = 1;
+                    last;
+                }
+                my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
+                if ($rem <= 0) {
+                    $kill_et->();
+                    $rc = 124;
+                    $done = 0;
+                    last;
+                }
+                my @r = $sel->can_read($rem);
+                if (!@r) {
+                    $kill_et->();
+                    $rc = 124;
+                    $done = 0;
+                    last;
+                }
+                for my $fh (@r) {
+                    if (fileno($fh) == fileno($et_err)) {
+                        my $chunk = '';
+                        my $n = sysread($fh, $chunk, 16384);
+                        if (defined($n) && $n > 0) {
+                            $err .= $chunk;
+                        }
+                    } else {
+                        my $chunk = '';
+                        my $n = sysread($fh, $chunk, 65536);
+                        if (!defined($n)) {
+                            next if $!{EAGAIN} || $!{EWOULDBLOCK};
+                            $kill_et->();
+                            $rc = 125;
+                            die "exiftool read error\n";
+                        }
+                        if ($n == 0) {
+                            $kill_et->();
+                            $rc = 125;
+                            die "exiftool EOF\n";
+                        }
+                        $et_out_buf .= $chunk;
+                    }
+                }
+            }
+
+            if ($done) {
+                # Brief non-blocking drain of stderr emitted before {ready}.
+                $err .= $drain_stderr->();
+                $rc = ($err =~ /^Error:/m) ? 1 : 0;
+                if ($flags & 1) {
+                    $out .= $err;
+                }
+            }
+        };
+
+        write_all($client, chr($rc & 0xFF));
+        write_all($client, $out) if length($out);
+        close($client);
+    }
+
+    $kill_et->();
+    close($server);
+    exit 0;
+}
+
+for (my $i = 0; $i < $workers; $i++) {
+    my $pid = fork();
+    die "exiftool-pool: fork failed: $!\n" unless defined $pid;
+    if ($pid == 0) {
+        run_worker();
+    }
+    $children{$pid} = 1;
+}
+
+# Parent supervises workers and optional parent_pid.
+while (!$stopping) {
+    sleep(0.25);
+    if ($parent_pid > 0 && !kill(0, $parent_pid)) {
+        last;
+    }
+    while ((my $dead = waitpid(-1, WNOHANG)) > 0) {
+        delete $children{$dead};
+    }
+    if (!$stopping && scalar(keys %children) < $workers) {
+        my $pid = fork();
+        if (defined($pid) && $pid == 0) {
+            run_worker();
+        } elsif (defined($pid)) {
+            $children{$pid} = 1;
+        }
+    }
+}
+
+for my $pid (keys %children) {
+    kill('TERM', $pid);
+}
+my $reap_deadline = clock_gettime(CLOCK_MONOTONIC) + 3.0;
+while (%children && clock_gettime(CLOCK_MONOTONIC) < $reap_deadline) {
+    while ((my $dead = waitpid(-1, WNOHANG)) > 0) {
+        delete $children{$dead};
+    }
+    sleep(0.05) if %children;
+}
+for my $pid (keys %children) {
+    kill('KILL', $pid);
+    waitpid($pid, 0);
+}
+
+close($server);
+unlink $sock_path if -e $sock_path || -l $sock_path;
+exit 0;

@@ -126,3 +126,33 @@ def test_prune_ignores_symlinked_library_candidate(tmp_path):
     body = response.json()
     assert body["removed"] == 0
     assert quar_file.exists()
+
+
+def test_empty_quarantine_skips_library_scan(monkeypatch):
+    def boom():
+        raise AssertionError("library index should not be scanned when quarantine is empty")
+
+    monkeypatch.setattr(app, "_library_name_sizes", boom)
+    response = client.get("/api/quarantine")
+    assert response.status_code == 200
+    assert response.json()["files"] == []
+
+
+def test_prune_verified_ignores_same_mtime_content_swap():
+    name = "DSC00006.ARW"
+    lib = SORTED_RAW / name
+    quar_file = QUAR_DATED / name
+    lib.write_bytes(b"A" * 2048)
+    quar_file.write_bytes(b"A" * 2048)
+    st = lib.stat()
+    # First check compares equal via pinned FDs (never caches via filecmp).
+    ok, _key = app._same_file_contents_pinned(quar_file, lib)
+    assert ok
+    # Replace library bytes while preserving exact size and mtime.
+    lib.write_bytes(b"Z" * 2048)
+    os.utime(lib, ns=(st.st_atime_ns, st.st_mtime_ns))
+    response = client.post("/api/quarantine/action", json={"action": "prune_verified"})
+    assert response.status_code == 200
+    assert response.json()["removed"] == 0
+    assert response.json()["kept"] == 1
+    assert quar_file.exists()

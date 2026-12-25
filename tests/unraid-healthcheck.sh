@@ -57,6 +57,20 @@ grep -q -- 'chat_id=-123456' "$CURL_LOG"
 echo "PASS: required Frame.io absence alerts and numeric chat ID is sent"
 
 new_case
+rm "$CASE_DIR/state/backup.stamp"
+run_check
+run_check
+[[ $(grep -c -- 'chat_id=-123456' "$CURL_LOG") -eq 1 ]]
+grep -q 'nightly backup has never completed' "$CASE_DIR/state/health.state"
+printf '%s\n' "$(date +%s)" > "$CASE_DIR/state/backup.stamp"
+chmod 0600 "$CASE_DIR/state/backup.stamp"
+run_check
+run_check
+[[ $(grep -c -- 'chat_id=-123456' "$CURL_LOG") -eq 2 ]]
+[[ ! -s "$CASE_DIR/state/health.state" ]]
+echo "PASS: unchanged backup failure and recovery each alert exactly once"
+
+new_case
 run_check FAKE_FTP_LISTEN_RC=1
 grep -q 'nothing listens on :21' "$CASE_DIR/state/health.state"
 echo "PASS: failed FTP readiness probe alerts"

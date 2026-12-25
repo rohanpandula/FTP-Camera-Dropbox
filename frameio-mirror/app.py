@@ -19,7 +19,9 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import stat
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -137,6 +139,7 @@ def _load_config() -> dict:
         "refresh_token_file": os.environ.get(
             "REFRESH_TOKEN_FILE", "/etc/frameio-oauth-state.json"
         ),
+        "state_backend": os.environ.get("STATE_BACKEND", "json").strip().lower(),
         # Durable bytes live on the private state mount until the sorter handoff
         # is complete. This must be a different container mount from /data.
         "staging_dir": os.environ.get(
@@ -145,7 +148,20 @@ def _load_config() -> dict:
         # Reconciliation: env vars override; otherwise auto-discovered from
         # first file.ready webhook and persisted to the state file.
         "c2c_folder_id": _get("FRAMEIO_C2C_FOLDER_ID", "c2c_folder_id"),
+        "c2c_root_folder_id": _get("FRAMEIO_C2C_ROOT_FOLDER_ID", "c2c_root_folder_id"),
         "c2c_account_id": _get("FRAMEIO_C2C_ACCOUNT_ID", "c2c_account_id"),
+        "reconcile_recent_dates": _bounded_int(
+            _get("RECONCILE_RECENT_DATES", "reconcile_recent_dates", "3"),
+            "RECONCILE_RECENT_DATES",
+            1,
+            16,
+        ),
+        "reconcile_alert_after_failures": _bounded_int(
+            _get("RECONCILE_ALERT_AFTER_FAILURES", "reconcile_alert_after_failures", "3"),
+            "RECONCILE_ALERT_AFTER_FAILURES",
+            1,
+            100,
+        ),
         "reconcile_interval_seconds": _bounded_int(
             _get("RECONCILE_INTERVAL_SECONDS", "reconcile_interval_seconds", "900"),
             "RECONCILE_INTERVAL_SECONDS",
@@ -300,7 +316,196 @@ def _state_parent_is_canonical(
     )
 
 
-def _load_state(*, strict: bool = False) -> dict:
+_SQLITE_BUCKETS = frozenset(
+    {
+        "pending_downloads",
+        "pending_deletes",
+        "pending_publications",
+        "retained_assets",
+        "completed_deletes",
+        "reconcile_cursors",
+    }
+)
+_SQLITE_LOCK = threading.RLock()
+_SQLITE_CACHE: dict[str, object] = {"key": None, "conn": None}
+
+
+def _state_backend_is_sqlite() -> bool:
+    backend = str(CFG.get("state_backend", "json")).strip().lower()
+    if backend not in ("json", "sqlite"):
+        raise ValueError(f"unsupported STATE_BACKEND: {backend}")
+    return backend == "sqlite"
+
+
+def _sqlite_db_leaf(json_leaf: str) -> str:
+    return f"{json_leaf[:-5]}.sqlite3" if json_leaf.endswith(".json") else f"{json_leaf}.sqlite3"
+
+
+def _close_sqlite_state() -> None:
+    with _SQLITE_LOCK:
+        conn = _SQLITE_CACHE.get("conn")
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        _SQLITE_CACHE["key"] = None
+        _SQLITE_CACHE["conn"] = None
+
+
+def _open_sqlite_conn() -> sqlite3.Connection:
+    json_path, parent, json_leaf = _state_path_parts()
+    db_leaf = _sqlite_db_leaf(json_leaf)
+    db_path = Path(parent) / db_leaf
+    parent_fd, expected_parent, _ = _open_state_parent()
+    fd: int | None = None
+    try:
+        fd = os.open(
+            db_leaf,
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=parent_fd,
+        )
+        node = os.fstat(fd)
+        path_node = os.stat(db_leaf, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(node.st_mode)
+            or node.st_nlink != 1
+            or node.st_uid != os.geteuid()
+            or not _same_inode(path_node, node)
+            or not _state_parent_is_canonical(parent_fd, expected_parent)
+        ):
+            raise ValueError("sqlite state db must be a private, owned, single-link regular file")
+        if node.st_mode & 0o077:
+            os.fchmod(fd, 0o600)
+        cache_key = (str(db_path), node.st_dev, node.st_ino)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(parent_fd)
+
+    cached_conn = _SQLITE_CACHE.get("conn")
+    if cached_conn is not None and _SQLITE_CACHE.get("key") == cache_key:
+        return cached_conn  # type: ignore[return-value]
+
+    _close_sqlite_state()
+    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=FULL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS kv_items ("
+        "bucket TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, "
+        "PRIMARY KEY (bucket, key))"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS meta ("
+        "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+    uv = conn.execute("PRAGMA user_version").fetchone()
+    if not uv or int(uv[0]) < 1:
+        conn.execute("PRAGMA user_version = 1")
+
+    # One-time migration of high-churn buckets from legacy state.json into SQLite.
+    migrated = conn.execute("SELECT value FROM meta WHERE key = 'migrated_v1'").fetchone()
+    if migrated is None:
+        legacy = _load_json_state(strict=True)
+        bucket_data = {k: v for k, v in legacy.items() if k in _SQLITE_BUCKETS}
+        non_bucket = {k: v for k, v in legacy.items() if k not in _SQLITE_BUCKETS}
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _sqlite_write_buckets_locked(conn, bucket_data)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('migrated_v1', '1')"
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            conn.close()
+            raise
+        if bucket_data:
+            # Strip migrated buckets from state.json so it stays tiny (OAuth + config only).
+            _save_json_state(non_bucket, base_state={})
+
+    _SQLITE_CACHE["key"] = cache_key
+    _SQLITE_CACHE["conn"] = conn
+    return conn
+
+
+def _sqlite_write_buckets_locked(conn: sqlite3.Connection, bucket_updates: dict) -> None:
+    for bucket, value in bucket_updates.items():
+        if bucket == "retained_assets":
+            if not isinstance(value, list):
+                raise ValueError("retained_assets state must be an array")
+            desired = {str(item): "1" for item in value if item}
+        else:
+            if not isinstance(value, dict):
+                raise ValueError(f"{bucket} state must be an object")
+            desired = {
+                str(k): json.dumps(v, separators=(",", ":"))
+                for k, v in value.items()
+            }
+        existing_rows = conn.execute(
+            "SELECT key, value FROM kv_items WHERE bucket = ?", (bucket,)
+        ).fetchall()
+        existing = {row[0]: row[1] for row in existing_rows}
+        to_delete = [(bucket, k) for k in existing if k not in desired]
+        to_upsert = [
+            (bucket, k, v)
+            for k, v in desired.items()
+            if existing.get(k) != v
+        ]
+        if to_delete:
+            conn.executemany(
+                "DELETE FROM kv_items WHERE bucket = ? AND key = ?", to_delete
+            )
+        if to_upsert:
+            conn.executemany(
+                "INSERT OR REPLACE INTO kv_items (bucket, key, value) VALUES (?, ?, ?)",
+                to_upsert,
+            )
+
+
+def _sqlite_load_buckets(*, strict: bool = False) -> dict:
+    with _SQLITE_LOCK:
+        try:
+            conn = _open_sqlite_conn()
+            rows = conn.execute("SELECT bucket, key, value FROM kv_items").fetchall()
+        except Exception as exc:
+            if strict:
+                raise
+            log.warning("Failed to read sqlite state: %s", exc)
+            return {}
+    out: dict = {}
+    retained: list[str] = []
+    for bucket, key, raw_val in rows:
+        if bucket not in _SQLITE_BUCKETS:
+            continue
+        if bucket == "retained_assets":
+            retained.append(key)
+        else:
+            d = out.setdefault(bucket, {})
+            d[key] = json.loads(raw_val)
+    if retained:
+        out["retained_assets"] = sorted(retained)
+    return out
+
+
+def _sqlite_save_buckets(bucket_updates: dict) -> None:
+    if not bucket_updates:
+        return
+    with _SQLITE_LOCK:
+        conn = _open_sqlite_conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _sqlite_write_buckets_locked(conn, bucket_updates)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def _load_json_state(*, strict: bool = False) -> dict:
     """Read the writable state JSON.
 
     Contains refresh_token plus any auto-discovered settings (c2c_folder_id,
@@ -363,12 +568,41 @@ def _load_state(*, strict: bool = False) -> dict:
             os.close(parent_fd)
 
 
+def _load_state(*, strict: bool = False) -> dict:
+    if _state_backend_is_sqlite():
+        # Open/migrate first so legacy bucket keys are moved into SQLite and stripped.
+        buckets = _sqlite_load_buckets(strict=strict)
+        state = _load_json_state(strict=strict)
+        for key in list(state):
+            if key in _SQLITE_BUCKETS:
+                state.pop(key, None)
+        state.update(buckets)
+        return state
+    return _load_json_state(strict=strict)
+
+
 def _save_state(updates: dict, *, base_state: dict | None = None) -> None:
+    """Merge and durably save private state."""
+    if _state_backend_is_sqlite():
+        bucket_updates = {k: v for k, v in updates.items() if k in _SQLITE_BUCKETS}
+        json_updates = {k: v for k, v in updates.items() if k not in _SQLITE_BUCKETS}
+        if bucket_updates:
+            _sqlite_save_buckets(bucket_updates)
+        if json_updates:
+            json_base = None
+            if base_state is not None:
+                json_base = {k: v for k, v in base_state.items() if k not in _SQLITE_BUCKETS}
+            _save_json_state(json_updates, base_state=json_base)
+        return
+    _save_json_state(updates, base_state=base_state)
+
+
+def _save_json_state(updates: dict, *, base_state: dict | None = None) -> None:
     """Merge and durably save private state, with a legacy bind-file fallback."""
     path, _parent, _leaf = _state_path_parts()
     # Never turn a read/I/O/JSON error into an empty authoritative state: doing
     # so could erase the refresh token and durable retry/publication receipts.
-    state = _load_state(strict=True) if base_state is None else dict(base_state)
+    state = _load_json_state(strict=True) if base_state is None else dict(base_state)
     state.update(updates)
     payload = json.dumps(state, separators=(",", ":")).encode("utf-8")
     if len(payload) > 1_000_000:
@@ -635,6 +869,60 @@ _PENDING_DELETES: dict[str, str] = {}
 _RETAINED_ASSETS: set[str] = set()
 _COMPLETED_DELETES: dict[str, int] = {}
 _RECONCILE_ROTATION = 0
+_RECONCILE_BACKLOG: list[tuple[str, str]] = []
+_REFILL_BACKOFF: dict[str, tuple[int, float]] = {}
+_SHARED_HTTP_CLIENT: httpx.AsyncClient | None = None
+
+
+@asynccontextmanager
+async def _http_client():
+    """Yield lifespan-managed pooled AsyncClient when active, else create a temporary one."""
+    if _SHARED_HTTP_CLIENT is not None and not _SHARED_HTTP_CLIENT.is_closed:
+        yield _SHARED_HTTP_CLIENT
+        return
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        yield client
+
+
+def _record_refill_outcome(asset_id: str, result: str | None) -> None:
+    if result in ("ok", "retained", "already_deleted", "skipped"):
+        _REFILL_BACKOFF.pop(asset_id, None)
+        return
+    if result is not None:
+        attempts = _REFILL_BACKOFF.get(asset_id, (0, 0.0))[0] + 1
+        delay = min(300.0, float(2 ** min(attempts, 8)))
+        _REFILL_BACKOFF[asset_id] = (attempts, time.monotonic() + delay)
+
+
+async def _maybe_refill_workers() -> int:
+    """Keep workers saturated from durable backlog without waiting for the next reconcile sweep."""
+    now = time.monotonic()
+    admitted = 0
+    while True:
+        async with _QUEUE_LOCK:
+            if len(_QUEUED_ASSETS) >= CFG["frameio_workers"]:
+                break
+            candidate: tuple[str, str] | None = None
+            keep: list[tuple[str, str]] = []
+            for aid, acct in _RECONCILE_BACKLOG:
+                if candidate is None and aid not in _QUEUED_ASSETS and aid not in _IN_FLIGHT:
+                    _, ready_at = _REFILL_BACKOFF.get(aid, (0, 0.0))
+                    if now >= ready_at:
+                        candidate = (aid, acct)
+                        continue
+                keep.append((aid, acct))
+            _RECONCILE_BACKLOG[:] = keep
+            if candidate is None:
+                break
+            aid, acct = candidate
+            try:
+                _JOB_QUEUE.put_nowait((acct, aid))
+            except asyncio.QueueFull:
+                _RECONCILE_BACKLOG.insert(0, (aid, acct))
+                break
+            _QUEUED_ASSETS.add(aid)
+            admitted += 1
+    return admitted
 
 
 async def _enqueue_asset_job(account_id: str, asset_id: str) -> bool:
@@ -653,16 +941,23 @@ async def _enqueue_asset_job(account_id: str, asset_id: str) -> bool:
 async def _asset_worker(worker_number: int) -> None:
     while True:
         account_id, asset_id = await _JOB_QUEUE.get()
+        result: str | None = None
         try:
-            await process_asset(account_id, asset_id)
+            result = await process_asset(account_id, asset_id)
         except asyncio.CancelledError:
             raise
         except Exception:
+            result = "error"
             log.exception("Frame.io worker %d failed asset %s", worker_number, asset_id)
         finally:
+            _record_refill_outcome(asset_id, result)
             async with _QUEUE_LOCK:
                 _QUEUED_ASSETS.discard(asset_id)
             _JOB_QUEUE.task_done()
+            try:
+                await _maybe_refill_workers()
+            except Exception:
+                log.debug("Worker refill check skipped after %s", asset_id)
 
 
 def _pending_downloads(*, strict: bool = False) -> dict[str, str]:
@@ -941,6 +1236,23 @@ async def _delete_upstream(
             headers={"Authorization": f"Bearer {token}"},
             timeout=30,
         )
+        if response.status_code == 401:
+            await _invalidate_token(token)
+            token = await get_token(client)
+            if local_guard is not None and not await _fd_to_thread(local_guard):
+                log.error("Hidden local bytes changed before upstream delete retry")
+                await notify_failure(
+                    "local_validation_failed",
+                    "A downloaded asset failed its pinned size/SHA-256 validation "
+                    "immediately before Frame.io deletion retry. Upstream was preserved.",
+                    throttle_minutes=15,
+                )
+                return None
+            response = await client.delete(
+                file_url,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=30,
+            )
     except Exception as exc:
         log.error("Failed to delete asset %s: %s", asset_id, exc)
         await notify_failure(
@@ -1079,6 +1391,89 @@ async def get_token(client: httpx.AsyncClient) -> str:
         return _TOKEN_CACHE["token"]
 
 
+async def _invalidate_token(bad_token: str) -> None:
+    """Drop a cached access token after an HTTP 401 so the next call refreshes."""
+    async with _TOKEN_LOCK:
+        if _TOKEN_CACHE["token"] == bad_token:
+            _TOKEN_CACHE["token"] = None
+            _TOKEN_CACHE["expires_at"] = 0.0
+
+
+_TRANSIENT_HTTP_STATUSES = frozenset({401, 403, 429, 500, 502, 503, 504})
+_TRANSIENT_MAX_ATTEMPTS = 3
+_TRANSIENT_RETRY_BASE_SECONDS = 0.5
+_RECONCILE_PACE_SECONDS = 0.25
+_RECONCILE_LIST_FAILURE_STREAK = 0
+
+
+def _retry_delay(resp: httpx.Response | None, attempt: int) -> float:
+    """Compute bounded backoff delay, honoring numeric Retry-After on 429."""
+    if _TRANSIENT_RETRY_BASE_SECONDS <= 0:
+        return 0.0
+    if resp is not None and resp.status_code == 429:
+        headers = getattr(resp, "headers", None) or {}
+        retry_after = headers.get("retry-after") or headers.get("Retry-After")
+        if isinstance(retry_after, str) and retry_after.strip().isdigit():
+            parsed = float(retry_after.strip())
+            if parsed > 0:
+                return min(parsed, 10.0)
+    return _TRANSIENT_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+
+
+async def _frameio_get_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    params: dict | None = None,
+    timeout: float = 30.0,
+    max_attempts: int | None = None,
+) -> httpx.Response:
+    """GET a Frame.io endpoint with token refresh on 401 and short transient retries."""
+    attempts = max(1, max_attempts or _TRANSIENT_MAX_ATTEMPTS)
+    for attempt in range(1, attempts + 1):
+        token = await get_token(client)
+        try:
+            resp = await client.get(
+                url,
+                params=params,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=timeout,
+            )
+        except httpx.TransportError as exc:
+            if attempt == attempts:
+                raise
+            delay = _retry_delay(None, attempt)
+            log.warning(
+                "Frame.io GET %s raised %s: %r (attempt %d/%d); retrying in %.2fs",
+                _redact_url(url),
+                type(exc).__name__,
+                exc,
+                attempt,
+                attempts,
+                delay,
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+            continue
+
+        if resp.status_code == 401:
+            await _invalidate_token(token)
+        if resp.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == attempts:
+            return resp
+        delay = _retry_delay(resp, attempt)
+        log.warning(
+            "Frame.io GET %s returned HTTP %d (attempt %d/%d); retrying in %.2fs",
+            _redact_url(url),
+            resp.status_code,
+            attempt,
+            attempts,
+            delay,
+        )
+        if delay > 0:
+            await asyncio.sleep(delay)
+    raise RuntimeError("unreachable")
+
+
 # ---------------------------------------------------------------------------
 # Reconciliation: periodic sweep of the C2C folder to catch missed webhooks
 # ---------------------------------------------------------------------------
@@ -1134,7 +1529,20 @@ def _parse_listing_page(body) -> tuple[list[str], str | None, int]:
 def _load_reconcile_cursor(
     account_id: str, folder_id: str, endpoint: str
 ) -> str | None:
-    cursor = _load_state(strict=True).get("reconcile_cursor", {})
+    state = _load_state(strict=True)
+    key = f"{account_id}:{folder_id}"
+    cursors = state.get("reconcile_cursors")
+    if isinstance(cursors, dict) and key in cursors:
+        entry = cursors.get(key)
+        if entry in ({}, None):
+            return None
+        if not isinstance(entry, dict):
+            raise ValueError("reconcile_cursors entry must be an object")
+        url = entry.get("url")
+        if not isinstance(url, str) or not url:
+            raise ValueError("reconcile_cursor URL is invalid")
+        return _validated_next_page_url(endpoint, url, endpoint)
+    cursor = state.get("reconcile_cursor", {})
     if cursor in ({}, None):
         return None
     if not isinstance(cursor, dict):
@@ -1151,39 +1559,63 @@ def _save_reconcile_cursor(
     url: str | None, account_id: str, folder_id: str
 ) -> None:
     state = _load_state(strict=True)
-    value = (
-        {"url": url, "account_id": account_id, "folder_id": folder_id}
-        if url
-        else {}
-    )
-    _save_state({"reconcile_cursor": value}, base_state=state)
+    raw = state.get("reconcile_cursors")
+    cursors = dict(raw) if isinstance(raw, dict) else {}
+    key = f"{account_id}:{folder_id}"
+    if url:
+        cursors[key] = {"url": url, "account_id": account_id, "folder_id": folder_id}
+    else:
+        cursors.pop(key, None)
+    legacy = state.get("reconcile_cursor")
+    updates: dict = {"reconcile_cursors": cursors}
+    if (
+        url is None
+        and isinstance(legacy, dict)
+        and legacy.get("account_id") == account_id
+        and legacy.get("folder_id") == folder_id
+    ):
+        updates["reconcile_cursor"] = {}
+    elif url is not None:
+        updates["reconcile_cursor"] = {
+            "url": url,
+            "account_id": account_id,
+            "folder_id": folder_id,
+        }
+    _save_state(updates, base_state=state)
 
 
 async def _process_reconcile_jobs(jobs: list[tuple[str, str]]) -> int:
-    """Admit one fair batch to fixed workers without blocking the next sweep."""
+    """Admit up to worker-width immediately and keep remaining jobs ready for continuous refill."""
     global _RECONCILE_ROTATION
     deduplicated: dict[str, str] = {}
     for asset_id, account_id in jobs:
         deduplicated.setdefault(asset_id, account_id)
     ordered = list(deduplicated.items())
     async with _QUEUE_LOCK:
-        # Reconciliation may fill only one worker-width of the shared admission
-        # set. Webhooks can still queue behind running jobs, while later sweeps
-        # never build an ever-growing reconcile backlog.
+        # Keep immediate queue pressure bounded to worker width, while storing
+        # overflow in _RECONCILE_BACKLOG so finishing workers immediately refill.
         limit = max(0, CFG["frameio_workers"] - len(_QUEUED_ASSETS))
     limit = min(limit, CFG["frameio_queue_size"])
     if ordered:
         start = _RECONCILE_ROTATION % len(ordered)
         rotated = ordered[start:] + ordered[:start]
         batch = rotated[:limit]
+        overflow = rotated[limit:]
         _RECONCILE_ROTATION = (start + len(batch)) % len(ordered)
     else:
         batch = []
-    if len(deduplicated) > len(batch):
-        log.warning(
-            "Reconcile admission budget reached: queueing %d of %d asset(s)",
+        overflow = []
+    async with _QUEUE_LOCK:
+        _RECONCILE_BACKLOG[:] = [
+            (aid, acct)
+            for aid, acct in overflow
+            if aid not in _QUEUED_ASSETS and aid not in _IN_FLIGHT
+        ]
+    if overflow:
+        log.info(
+            "Reconcile admission: queueing %d now, %d buffered for continuous worker refill",
             len(batch),
-            len(deduplicated),
+            len(overflow),
         )
     admitted = 0
     for asset_id, account_id in batch:
@@ -1210,16 +1642,165 @@ def _reconcile_folder_ids() -> list[str]:
     return []
 
 
-async def _sweep_folder(
-    client: httpx.AsyncClient, auth: dict, account_id: str, folder_id: str
-) -> tuple[list[str], bool]:
-    """List one ingest folder. Returns (assets_seen, listing_complete).
+async def _list_folder_children_bounded(
+    client: httpx.AsyncClient,
+    account_id: str,
+    folder_id: str,
+    *,
+    max_pages: int = 20,
+) -> tuple[list[dict] | None, str | None]:
+    """List child items of a Frame.io folder with pagination and loop guards."""
+    endpoint = f"{FRAMEIO_API}/accounts/{account_id}/folders/{folder_id}/children"
+    url = endpoint
+    params: dict | None = {"page_size": 100}
+    seen_urls = {url}
+    items: list[dict] = []
+    for _ in range(max_pages):
+        resp = await _frameio_get_with_retry(client, url, params=params, timeout=30)
+        if resp.status_code != 200:
+            return None, (
+                f"HTTP {resp.status_code} listing children of {folder_id[:8]}…: "
+                f"{resp.text[:200]}"
+            )
+        try:
+            body = resp.json()
+            if not isinstance(body, dict):
+                raise ValueError("children response must be an object")
+            data = body.get("data")
+            if not isinstance(data, list):
+                raise ValueError("children data must be an array")
+            links = body.get("links") if "links" in body else {}
+            if not isinstance(links, dict):
+                raise ValueError("children links must be an object")
+            next_link = links.get("next")
+            if next_link is not None and (
+                not isinstance(next_link, str) or not next_link.strip()
+            ):
+                raise ValueError("children next link is invalid")
+            for item in data:
+                if not isinstance(item, dict):
+                    raise ValueError("children items must be objects")
+            items.extend(data)
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            return None, f"malformed children response for {folder_id[:8]}…: {exc}"
+        if next_link is None:
+            return items, None
+        try:
+            next_url = _validated_next_page_url(url, next_link, endpoint)
+        except ValueError as exc:
+            return None, f"invalid children pagination for {folder_id[:8]}…: {exc}"
+        if next_url in seen_urls:
+            return None, f"children pagination loop for {folder_id[:8]}…"
+        seen_urls.add(next_url)
+        url = next_url
+        params = None
+    return items, None
 
-    Body unchanged from the original single-folder reconcile: per-folder
-    persisted cursors, page budgets, pagination-loop and malformed-page
-    defenses all apply to each folder independently."""
+
+async def _discover_recent_c2c_folders(
+    client: httpx.AsyncClient,
+    account_id: str,
+    root_folder_id: str,
+) -> tuple[list[str], list[str], bool, str | None]:
+    """Walk Cloud_Devices -> newest N date folders -> camera leaf folders."""
+    date_children, err = await _list_folder_children_bounded(
+        client, account_id, root_folder_id
+    )
+    if date_children is None:
+        return [], [], False, err
+
+    direct_files: list[str] = []
+    date_folders: list[dict] = []
+    for item in date_children:
+        item_type = item.get("type")
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or not item_id or len(item_id) > 200:
+            continue
+        if item_type == "file":
+            direct_files.append(item_id)
+        elif item_type == "folder":
+            date_folders.append(item)
+
+    # Newest capture dates first; Frame.io names these YYYY_MM_DD and updates
+    # updated_at when cameras upload.
+    date_folders.sort(
+        key=lambda item: (str(item.get("updated_at") or ""), str(item.get("name") or "")),
+        reverse=True,
+    )
+    selected_dates = date_folders[: CFG["reconcile_recent_dates"]]
+
+    leaf_folders: list[str] = []
+    # Only an exhaustive date-folder walk is complete for receipt pruning.
+    complete = len(date_folders) <= CFG["reconcile_recent_dates"]
+    first_err: str | None = None
+
+    def _add_leaf(fid: str) -> None:
+        if fid not in leaf_folders and len(leaf_folders) < 16:
+            leaf_folders.append(fid)
+
+    for date_item in selected_dates:
+        date_id = date_item["id"]
+        if _RECONCILE_PACE_SECONDS > 0:
+            await asyncio.sleep(_RECONCILE_PACE_SECONDS)
+        mid_children, err = await _list_folder_children_bounded(
+            client, account_id, date_id
+        )
+        if mid_children is None:
+            complete = False
+            first_err = first_err or err
+            continue
+        mid_subfolders: list[str] = []
+        for mid in mid_children:
+            mid_type = mid.get("type")
+            mid_id = mid.get("id")
+            if not isinstance(mid_id, str) or not mid_id or len(mid_id) > 200:
+                continue
+            if mid_type == "file":
+                direct_files.append(mid_id)
+            elif mid_type == "folder":
+                mid_subfolders.append(mid_id)
+        if not mid_subfolders:
+            _add_leaf(date_id)
+            continue
+        for mid_id in mid_subfolders:
+            if len(leaf_folders) >= 16:
+                break
+            if _RECONCILE_PACE_SECONDS > 0:
+                await asyncio.sleep(_RECONCILE_PACE_SECONDS)
+            cam_children, err = await _list_folder_children_bounded(
+                client, account_id, mid_id
+            )
+            if cam_children is None:
+                complete = False
+                first_err = first_err or err
+                continue
+            has_cam_subfolder = False
+            for cam in cam_children:
+                cam_type = cam.get("type")
+                cam_id = cam.get("id")
+                if not isinstance(cam_id, str) or not cam_id or len(cam_id) > 200:
+                    continue
+                if cam_type == "file":
+                    direct_files.append(cam_id)
+                elif cam_type == "folder":
+                    has_cam_subfolder = True
+                    _add_leaf(cam_id)
+            if not has_cam_subfolder:
+                _add_leaf(mid_id)
+
+    return direct_files, leaf_folders, complete, first_err
+
+
+async def _sweep_folder(
+    client: httpx.AsyncClient, account_id: str, folder_id: str
+) -> tuple[list[str], bool, str | None]:
+    """List one ingest folder. Returns (assets_seen, listing_complete, error_detail).
+
+    Per-folder persisted cursors, page budgets, pagination-loop and
+    malformed-page defenses all apply to each folder independently."""
     orphans: list[str] = []
     listing_complete = False
+    error_detail: str | None = None
     endpoint = (
         f"{FRAMEIO_API}/accounts/{account_id}/folders/{folder_id}/files"
     )
@@ -1247,7 +1828,7 @@ async def _sweep_folder(
     items_seen = 0
     deadline = time.monotonic() + CFG["reconcile_max_seconds"]
     while True:
-        resp = await client.get(url, params=params, headers=auth, timeout=30)
+        resp = await _frameio_get_with_retry(client, url, params=params, timeout=30)
         if resp.status_code != 200:
             if resumed and pages_seen == 0 and resp.status_code in (400, 404, 410):
                 log.warning(
@@ -1260,16 +1841,14 @@ async def _sweep_folder(
                 resumed = False
                 seen_page_urls = {endpoint}
                 continue
-            log.error(
+            error_detail = (
+                f"HTTP {resp.status_code} listing folder {folder_id[:8]}…: "
+                f"{resp.text[:200]}"
+            )
+            log.warning(
                 "Reconcile: list failed HTTP %d %s",
                 resp.status_code,
                 resp.text[:200],
-            )
-            await notify_failure(
-                "reconcile_list_failed",
-                f"HTTP {resp.status_code} listing folder {folder_id[:8]}…: "
-                f"{resp.text[:200]}",
-                throttle_minutes=60,
             )
             break
         try:
@@ -1344,11 +1923,12 @@ async def _sweep_folder(
             break
         url = next_url
         params = None
-    return orphans, listing_complete
+    return orphans, listing_complete, error_detail
 
 
 async def reconcile_once() -> int:
     """Walk the C2C folder and queue orphan files. Returns count admitted."""
+    global _RECONCILE_LIST_FAILURE_STREAK
     if not (CFG["adobe_client_id"] and CFG["adobe_client_secret"]):
         return 0
 
@@ -1359,37 +1939,110 @@ async def reconcile_once() -> int:
     for publication_id, publication in _pending_publications(strict=True).items():
         pending_snapshot.setdefault(publication_id, publication["account_id"])
 
+    state = _load_state()
     folder_ids = _reconcile_folder_ids()
-    account_id = CFG["c2c_account_id"] or _load_state().get("c2c_account_id")
-    if not (folder_ids and account_id):
+    root_folder_id = CFG["c2c_root_folder_id"] or state.get("c2c_root_folder_id")
+    if not isinstance(root_folder_id, str):
+        root_folder_id = ""
+    account_id = CFG["c2c_account_id"] or state.get("c2c_account_id")
+    if not ((folder_ids or root_folder_id) and account_id):
         log.debug("Reconcile listing skipped — no folder_id discovered yet")
         return await _process_reconcile_jobs(list(pending_snapshot.items()))
 
     orphans: list[str] = []
     listing_complete = True
+    list_errors: list[str] = []
     try:
-        async with httpx.AsyncClient(follow_redirects=True) as client:
-            token = await get_token(client)
-            auth = {"Authorization": f"Bearer {token}"}
+        async with _http_client() as client:
+            await get_token(client)
+            sweep_ids: list[str] = []
+            if root_folder_id:
+                direct_files, discovered_folders, disc_complete, disc_err = (
+                    await _discover_recent_c2c_folders(
+                        client, account_id, root_folder_id
+                    )
+                )
+                orphans.extend(direct_files)
+                listing_complete = listing_complete and disc_complete
+                if disc_err:
+                    list_errors.append(disc_err)
+                for fid in discovered_folders:
+                    if fid not in sweep_ids:
+                        sweep_ids.append(fid)
+                cursors = state.get("reconcile_cursors")
+                if isinstance(cursors, dict):
+                    for entry in cursors.values():
+                        if isinstance(entry, dict) and entry.get("account_id") == account_id:
+                            cfid = entry.get("folder_id")
+                            if isinstance(cfid, str) and cfid and cfid not in sweep_ids:
+                                sweep_ids.append(cfid)
+                cursor = state.get("reconcile_cursor")
+                if isinstance(cursor, dict) and cursor.get("account_id") == account_id:
+                    cursor_fid = cursor.get("folder_id")
+                    if (
+                        isinstance(cursor_fid, str)
+                        and cursor_fid
+                        and cursor_fid not in sweep_ids
+                    ):
+                        sweep_ids.append(cursor_fid)
+                # Keep the newest 2 webhook-discovered folders as a safety fallback
+                # if discovery partially failed or missed an older active day.
+                for fid in folder_ids[-2:]:
+                    if fid not in sweep_ids:
+                        sweep_ids.append(fid)
+            else:
+                sweep_ids = list(folder_ids)
+
             # One sweep per paired camera's folder. Receipt pruning below
             # requires EVERY folder to have listed completely.
-            for folder_id in folder_ids:
-                folder_assets, folder_complete = await _sweep_folder(
-                    client, auth, account_id, folder_id
+            for idx, folder_id in enumerate(sweep_ids):
+                if idx > 0 and _RECONCILE_PACE_SECONDS > 0:
+                    await asyncio.sleep(_RECONCILE_PACE_SECONDS)
+                folder_assets, folder_complete, folder_err = await _sweep_folder(
+                    client, account_id, folder_id
                 )
                 orphans.extend(folder_assets)
                 listing_complete = listing_complete and folder_complete
+                if folder_err:
+                    list_errors.append(folder_err)
 
     except Exception as exc:
         listing_complete = False
         # httpx timeout exceptions stringify to an empty message, which produced
         # "Reconcile listing failed: " with nothing after the colon on 2026-08-23.
         log.error("Reconcile listing failed: %s: %r", type(exc).__name__, exc)
-        await notify_failure(
-            "reconcile_list_failed",
-            f"Frame.io folder listing raised {type(exc).__name__}; durable jobs will still retry.",
-            throttle_minutes=60,
+        list_errors.append(
+            f"Frame.io folder listing raised {type(exc).__name__}; durable jobs will still retry."
         )
+
+    if list_errors:
+        _RECONCILE_LIST_FAILURE_STREAK += 1
+        threshold = CFG["reconcile_alert_after_failures"]
+        if _RECONCILE_LIST_FAILURE_STREAK >= threshold:
+            log.error(
+                "Reconcile listing failed %d consecutive sweep(s): %s",
+                _RECONCILE_LIST_FAILURE_STREAK,
+                list_errors[0],
+            )
+            await notify_failure(
+                "reconcile_list_failed",
+                f"{list_errors[0]} (consecutive failures: {_RECONCILE_LIST_FAILURE_STREAK})",
+                throttle_minutes=60,
+            )
+        else:
+            log.warning(
+                "Reconcile listing transient failure (%d/%d before alert): %s",
+                _RECONCILE_LIST_FAILURE_STREAK,
+                threshold,
+                list_errors[0],
+            )
+    else:
+        if _RECONCILE_LIST_FAILURE_STREAK > 0:
+            log.info(
+                "Reconcile listing recovered after %d consecutive failing sweep(s)",
+                _RECONCILE_LIST_FAILURE_STREAK,
+            )
+        _RECONCILE_LIST_FAILURE_STREAK = 0
 
     visible_assets = set(orphans)
     await _prune_retained_assets(visible_assets, listing_complete)
@@ -1468,6 +2121,11 @@ _START_TIME = time.monotonic()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _SHARED_HTTP_CLIENT
+    _SHARED_HTTP_CLIENT = httpx.AsyncClient(
+        follow_redirects=True,
+        limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+    )
     # One-time startup ping so user knows alerts are working
     if _TG:
         await _tg_send(
@@ -1505,9 +2163,19 @@ async def lifespan(app: FastAPI):
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
+        if _SHARED_HTTP_CLIENT is not None:
+            await _SHARED_HTTP_CLIENT.aclose()
+            _SHARED_HTTP_CLIENT = None
 
 
-app = FastAPI(title="frameio-mirror", version="1.0.0", lifespan=lifespan)
+app = FastAPI(
+    title="frameio-mirror",
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 
 def _verify_signature(
@@ -1720,6 +2388,11 @@ def _validate_durable_state_semantics() -> None:
     token = state.get("refresh_token")
     if token is not None and (not isinstance(token, str) or not token):
         raise ValueError("refresh_token state is invalid")
+    root_folder = state.get("c2c_root_folder_id")
+    if root_folder is not None and (
+        not isinstance(root_folder, str) or not root_folder or len(root_folder) > 200
+    ):
+        raise ValueError("c2c_root_folder_id state is invalid")
     # Reuse the exact schemas that workers trust so health cannot report 200
     # while reconciliation immediately rejects the same durable receipts.
     _pending_downloads(strict=True)
@@ -3557,7 +4230,7 @@ async def _process_asset_inner(account_id: str, asset_id: str) -> str:
 
     file_url = f"{FRAMEIO_API}/accounts/{account_id}/files/{asset_id}"
 
-    async with httpx.AsyncClient(follow_redirects=True) as client:
+    async with _http_client() as client:
         try:
             recovered = await _resume_publication(client, account_id, asset_id)
             if recovered is not None:
@@ -3612,6 +4285,16 @@ async def _process_asset_inner(account_id: str, asset_id: str) -> str:
                 headers=auth,
                 timeout=30,
             )
+            if meta_resp.status_code == 401:
+                await _invalidate_token(token)
+                token = await get_token(client)
+                auth = {"Authorization": f"Bearer {token}"}
+                meta_resp = await client.get(
+                    file_url,
+                    params={"include": "media_links.original"},
+                    headers=auth,
+                    timeout=30,
+                )
             meta_resp.raise_for_status()
             try:
                 body = meta_resp.json()

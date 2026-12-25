@@ -351,8 +351,9 @@ does not hand incoming files to the wrong account.
 The healthcheck accepts either the Compose FTP name (`camera-ftp`) or the
 legacy Unraid name (`pure-ftpd`). Frame.io is optional by default; set
 `REQUIRE_FRAMEIO=1` in its cron command only when that mirror must be present.
-The backup and health scripts keep their stamps and alert state in the
-root-only `/var/lib/ftpdropbox-health/` directory.
+The backup completion stamp lives in root-only
+`/mnt/user/appdata/ftpdropbox-health/backup.stamp` so it survives Unraid reboots.
+Alert state remains in root-only `/var/lib/ftpdropbox-health/`.
 The same cron also alerts on an aborted FTP upload: it reads the FTP container's log for a `451-Transfer aborted`, reports the filename, bytes received, KB/s, and the advice to re-send from the card, sending one message per abort, deduplicated through a fingerprint file in that same directory.
 
 **Hostname instead of raw IP:** add an mDNS alias in `/boot/config/go`:

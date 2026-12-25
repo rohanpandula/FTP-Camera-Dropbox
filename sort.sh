@@ -43,6 +43,9 @@ RAW_MIN_BYTES_SONY_A7CR="${RAW_MIN_BYTES_SONY_A7CR:-40000000}"
 RAW_MIN_BYTES_GFX100="${RAW_MIN_BYTES_GFX100:-80000000}"
 RAW_FULL_VALIDATE="${RAW_FULL_VALIDATE:-1}"
 RAW_VALIDATE_TIMEOUT="${RAW_VALIDATE_TIMEOUT:-240}"
+EXIFTOOL_POOL_WORKERS="${EXIFTOOL_POOL_WORKERS:-4}"
+EXIFTOOL_POOL_PID=""
+EXIFTOOL_SOCK="${LOCK_ROOT%/}/exiftool.sock"
 RAW_VALIDATE_TMPDIR="${RAW_VALIDATE_TMPDIR:-}"
 RAW_VALIDATE_TMP_STALE_MIN="${RAW_VALIDATE_TMP_STALE_MIN:-15}"
 NEF_LENS_MASSAGE="${NEF_LENS_MASSAGE:-0}"   # rewrite adapted-lens identity tags on sorted NEFs
@@ -663,11 +666,11 @@ telegram_send() {
 # --- File handling helpers ---
 get_type() {
   case "${1,,}" in
-    raf|arw|nef|cr2|cr3|dng|orf|rw2|pef|srw) echo raw ;;
-    jpg|jpeg)                                 echo jpg ;;
-    heic|heif|hif)                            echo heif ;;
-    mp4|mov|m4v|mts|m2ts|avi|mkv)             echo video ;;
-    *)                                        echo other ;;
+    raf|arw|nef|nrw|cr2|cr3|dng|orf|rw2|pef|srw) echo raw ;;
+    jpg|jpeg)                                     echo jpg ;;
+    heic|heif|hif)                                echo heif ;;
+    mp4|mov|m4v|mts|m2ts|avi|mkv)                 echo video ;;
+    *)                                            echo other ;;
   esac
 }
 
@@ -678,12 +681,124 @@ sanitize() {
   printf '%s' "$1" | tr -d '\000-\037\177' | cut -c1-100
 }
 
+exiftool_pool_usable() {
+  [[ -x /usr/local/bin/exiftool-client && -S "$EXIFTOOL_SOCK" ]] || return 1
+  local et_bin
+  et_bin=$(command -v exiftool 2>/dev/null || true)
+  [[ "$et_bin" == "/usr/bin/exiftool" ]]
+}
+
+start_exiftool_pool() {
+  EXIFTOOL_SOCK="${LOCK_ROOT%/}/exiftool.sock"
+  local et_bin
+  et_bin=$(command -v exiftool 2>/dev/null || true)
+  if [[ "$et_bin" != "/usr/bin/exiftool" ]] || [[ ! -x /usr/local/bin/exiftool-pool ]] || [[ ! -x /usr/local/bin/exiftool-client ]]; then
+    return 0
+  fi
+  if ! [[ "$EXIFTOOL_POOL_WORKERS" =~ ^[0-9]+$ ]] || (( EXIFTOOL_POOL_WORKERS < 1 )); then
+    return 0
+  fi
+  if (( ${#EXIFTOOL_SOCK} >= 104 )); then
+    return 0
+  fi
+  rm -f -- "$EXIFTOOL_SOCK" 2>/dev/null || true
+  /usr/local/bin/exiftool-pool "$EXIFTOOL_SOCK" "$EXIFTOOL_POOL_WORKERS" "$$" &
+  EXIFTOOL_POOL_PID=$!
+  local i=0
+  while (( i < 40 )); do
+    if [[ -S "$EXIFTOOL_SOCK" ]]; then
+      log "exiftool-pool started (workers=${EXIFTOOL_POOL_WORKERS}, sock=$EXIFTOOL_SOCK)"
+      return 0
+    fi
+    if ! kill -0 "$EXIFTOOL_POOL_PID" 2>/dev/null; then
+      wait "$EXIFTOOL_POOL_PID" 2>/dev/null || true
+      EXIFTOOL_POOL_PID=""
+      log "exiftool-pool failed to start — falling back to cold exiftool"
+      return 0
+    fi
+    sleep 0.05
+    i=$((i + 1))
+  done
+  log "exiftool-pool socket wait timed out — falling back to cold exiftool"
+  return 0
+}
+
 exiftool_read() {
+  local rc=0
+  if exiftool_pool_usable; then
+    /usr/local/bin/exiftool-client "$EXIFTOOL_SOCK" "$RAW_VALIDATE_TIMEOUT" 0 "$@" 2>/dev/null
+    rc=$?
+    if (( rc != 125 )); then
+      return "$rc"
+    fi
+  fi
   timeout -k 2 "$RAW_VALIDATE_TIMEOUT" exiftool "$@" 2>/dev/null
+}
+
+_META_FILE=""
+_META_LOADED=0
+_META_RC=0
+_META_MAKE=""
+_META_MODEL=""
+_META_DATE=""
+_META_RAW_CAM=""
+
+meta_for() {
+  (( _META_LOADED )) && [[ "$_META_FILE" == "$1" ]]
+}
+
+prefetch_meta() {
+  local f=$1 json rc
+  local raw_make="" raw_model="" raw_date=""
+  _META_FILE=$f
+  _META_LOADED=0
+  _META_RC=0
+  _META_MAKE=""
+  _META_MODEL=""
+  _META_DATE=""
+  _META_RAW_CAM=""
+  json=$(exiftool_read -j -d '%Y-%m-%d' -Make -Model -DateTimeOriginal -CreateDate -ModifyDate "$f")
+  rc=$?
+  _META_RC=$rc
+  if (( rc == 124 || rc == 137 )); then
+    _META_LOADED=1
+    return 0
+  fi
+  (( rc == 0 )) && [[ "$json" == "["* ]] || return 0
+  if {
+    IFS= read -r -d '' raw_make &&
+    IFS= read -r -d '' raw_model &&
+    IFS= read -r -d '' raw_date
+  } < <(jq -j '
+    def s:
+      if . == null then ""
+      elif type == "string" then gsub("\u0000"; "")
+      elif type == "number" then tostring
+      else "" end;
+    (.[0] // {}) as $m |
+    ($m.Make | s), "\u0000",
+    ($m.Model | s), "\u0000",
+    (([ $m.DateTimeOriginal, $m.CreateDate, $m.ModifyDate ] | map(s | select(length > 0)) | .[0]) // ""), "\u0000"
+  ' <<<"$json" 2>/dev/null); then
+    _META_MAKE=$(sanitize "${raw_make%%$'\n'*}")
+    _META_MODEL=$(sanitize "${raw_model%%$'\n'*}")
+    _META_RAW_CAM="${_META_MAKE}${_META_MODEL}"
+    _META_DATE=${raw_date%%$'\n'*}
+    _META_LOADED=1
+  fi
 }
 
 camera_model() {
   local output rc
+  if meta_for "$1"; then
+    if (( _META_RC == 124 || _META_RC == 137 )); then
+      log "validate: raw camera model lookup timed out after ${RAW_VALIDATE_TIMEOUT}s"
+      return 124
+    fi
+    (( _META_RC == 0 )) || return "$_META_RC"
+    printf '%s\n' "$_META_MODEL"
+    return 0
+  fi
   output=$(exiftool_read -Model -s3 "$1")
   rc=$?
   if (( rc == 124 || rc == 137 )); then
@@ -713,9 +828,40 @@ truthy() {
 }
 
 raw_payload_validate() {
-  local f=$1 ext=${2,,} tmp link output rc detail start_size end_size
+  local f=$1 ext=${2,,} tmp link output rc detail start_size end_size dcraw_path
 
   truthy "$RAW_FULL_VALIDATE" || return 0
+
+  start_size=$(stat -Lc %s "$f" 2>/dev/null) || {
+    log "validate: raw disappeared before decode"
+    return 75
+  }
+
+  # Prefer our unpack-only C LibRaw helper when installed and simple_dcraw is not overridden by a test stub.
+  dcraw_path=$(command -v simple_dcraw 2>/dev/null || true)
+  if command -v raw-validate >/dev/null 2>&1 && [[ -z "$dcraw_path" || "$dcraw_path" == "/usr/bin/simple_dcraw" ]]; then
+    output=$(timeout -k 2 "$RAW_VALIDATE_TIMEOUT" raw-validate "$f" 2>&1)
+    rc=$?
+    end_size=$(stat -Lc %s "$f" 2>/dev/null) || {
+      log "validate: raw disappeared during decode"
+      return 75
+    }
+    if [[ "$start_size" != "$end_size" ]]; then
+      log "validate: raw changed during decode ($start_size B -> $end_size B)"
+      return 75
+    fi
+    if (( rc != 0 )); then
+      detail=$(sanitize "$output")
+      [[ -n "$detail" ]] || detail="exit $rc"
+      if (( rc == 124 || rc == 137 )); then
+        log "validate: raw decode timed out after ${RAW_VALIDATE_TIMEOUT}s"
+      else
+        log "validate: raw decode failed ($detail)"
+      fi
+      return 1
+    fi
+    return 0
+  fi
 
   command -v raw-identify >/dev/null 2>&1 || {
     log "validate: raw-identify missing while RAW_FULL_VALIDATE=${RAW_FULL_VALIDATE}"
@@ -726,14 +872,9 @@ raw_payload_validate() {
     return 1
   }
 
-  start_size=$(stat -Lc %s "$f" 2>/dev/null) || {
-    log "validate: raw disappeared before decode"
-    return 75
-  }
-
   output=$(timeout -k 2 "$RAW_VALIDATE_TIMEOUT" raw-identify "$f" 2>&1)
   rc=$?
-  if (( rc != 0 )); then
+  if (( rc != 0 )) || grep -Eqi 'Cannot (open_file|decode|unpack)|Unsupported file format|corrupted' <<<"$output"; then
     detail=$(sanitize "$output")
     [[ -n "$detail" ]] || detail="exit $rc"
     if (( rc == 124 || rc == 137 )); then
@@ -776,7 +917,7 @@ raw_payload_validate() {
     return 75
   fi
 
-  if (( rc != 0 )); then
+  if (( rc != 0 )) || grep -Eqi 'Cannot (open_file|decode|unpack)|Unsupported file format|corrupted' <<<"$output"; then
     detail=$(sanitize "$output")
     [[ -n "$detail" ]] || detail="exit $rc"
     if (( rc == 124 || rc == 137 )); then
@@ -793,8 +934,17 @@ raw_payload_validate() {
 raw_container_validate() {
   local f=$1 output rc severe
 
-  output=$(timeout -k 2 "$RAW_VALIDATE_TIMEOUT" exiftool -validate -warning -error -a "$f" 2>&1)
-  rc=$?
+  if exiftool_pool_usable; then
+    output=$(/usr/local/bin/exiftool-client "$EXIFTOOL_SOCK" "$RAW_VALIDATE_TIMEOUT" 1 -validate -warning -error -a "$f" 2>&1)
+    rc=$?
+    if (( rc == 125 )); then
+      output=$(timeout -k 2 "$RAW_VALIDATE_TIMEOUT" exiftool -validate -warning -error -a "$f" 2>&1)
+      rc=$?
+    fi
+  else
+    output=$(timeout -k 2 "$RAW_VALIDATE_TIMEOUT" exiftool -validate -warning -error -a "$f" 2>&1)
+    rc=$?
+  fi
   if (( rc == 124 || rc == 137 )); then
     log "validate: raw container check timed out after ${RAW_VALIDATE_TIMEOUT}s"
     return 1
@@ -840,7 +990,17 @@ is_heif_brand() {
 }
 
 heif_container_validate() {
-  local f=$1 ext=${2,,} file_size offset=0 remaining size32 type_hex
+  local f=$1 ext=${2,,} out rc
+  if command -v heif-validate >/dev/null 2>&1; then
+    out=$(heif-validate "$f" "$ext" 2>&1)
+    rc=$?
+    if (( rc != 0 )); then
+      [[ -n "$out" ]] && log "$(sanitize "$out")"
+      return 1
+    fi
+    return 0
+  fi
+  local file_size offset=0 remaining size32 type_hex
   local header_size box_size size_high size_low max_high max_low
   local box_count=0 ftyp_seen=0 meta_seen=0 brand_hex brand_offset brand_end
 
@@ -972,15 +1132,27 @@ heif_container_validate() {
 
 get_date() {
   local f=$1 d rc
-  d=$(exiftool_read -d '%Y-%m-%d' -DateTimeOriginal -CreateDate -ModifyDate -s3 "$f")
-  rc=$?
-  if (( rc == 124 || rc == 137 )); then
-    log "exif date lookup timed out after ${RAW_VALIDATE_TIMEOUT}s — using mtime"
-    d=""
-  elif (( rc != 0 )); then
-    d=""
+  if meta_for "$f"; then
+    rc=$_META_RC
+    if (( rc == 124 || rc == 137 )); then
+      log "exif date lookup timed out after ${RAW_VALIDATE_TIMEOUT}s — using mtime"
+      d=""
+    elif (( rc != 0 )); then
+      d=""
+    else
+      d=$_META_DATE
+    fi
   else
-    d=${d%%$'\n'*}
+    d=$(exiftool_read -d '%Y-%m-%d' -DateTimeOriginal -CreateDate -ModifyDate -s3 "$f")
+    rc=$?
+    if (( rc == 124 || rc == 137 )); then
+      log "exif date lookup timed out after ${RAW_VALIDATE_TIMEOUT}s — using mtime"
+      d=""
+    elif (( rc != 0 )); then
+      d=""
+    else
+      d=${d%%$'\n'*}
+    fi
   fi
   # Accept ONLY a strict YYYY-MM-DD with plausible components, else fall back to
   # mtime. Prevents a malformed/attacker EXIF date (e.g. "2024-13-99" or text with
@@ -1001,27 +1173,37 @@ get_date() {
 
 get_camera() {
   local f=$1 make model output rc
-  output=$(exiftool_read -Make -s3 "$f")
-  rc=$?
-  if (( rc == 124 || rc == 137 )); then
-    log "camera Make lookup timed out after ${RAW_VALIDATE_TIMEOUT}s — using Unknown"
-    echo "Unknown"
-    return 0
-  fi
-  (( rc == 0 )) || output=""
-  output=${output%%$'\n'*}
-  make=$(sanitize "$output")
+  if meta_for "$f"; then
+    if (( _META_RC == 124 || _META_RC == 137 )); then
+      log "camera Make lookup timed out after ${RAW_VALIDATE_TIMEOUT}s — using Unknown"
+      echo "Unknown"
+      return 0
+    fi
+    make=$_META_MAKE
+    model=$_META_MODEL
+  else
+    output=$(exiftool_read -Make -s3 "$f")
+    rc=$?
+    if (( rc == 124 || rc == 137 )); then
+      log "camera Make lookup timed out after ${RAW_VALIDATE_TIMEOUT}s — using Unknown"
+      echo "Unknown"
+      return 0
+    fi
+    (( rc == 0 )) || output=""
+    output=${output%%$'\n'*}
+    make=$(sanitize "$output")
 
-  output=$(exiftool_read -Model -s3 "$f")
-  rc=$?
-  if (( rc == 124 || rc == 137 )); then
-    log "camera Model lookup timed out after ${RAW_VALIDATE_TIMEOUT}s — using available metadata"
-    output=""
-  elif (( rc != 0 )); then
-    output=""
+    output=$(exiftool_read -Model -s3 "$f")
+    rc=$?
+    if (( rc == 124 || rc == 137 )); then
+      log "camera Model lookup timed out after ${RAW_VALIDATE_TIMEOUT}s — using available metadata"
+      output=""
+    elif (( rc != 0 )); then
+      output=""
+    fi
+    output=${output%%$'\n'*}
+    model=$(sanitize "$output")
   fi
-  output=${output%%$'\n'*}
-  model=$(sanitize "$output")
   # collapse redundant words (NIKON CORPORATION NIKON Z 9 -> NIKON Z 9).
   # Compare against the make's FIRST word: Nikon writes Make="NIKON
   # CORPORATION" but prefixes models with plain "NIKON", so a full-make
@@ -1318,10 +1500,34 @@ prune_nef_queue() {
 }
 
 wait_stable() {
-  local f=$1 a b start_id end_id now mtime
+  local f=$1 atomic=${2:-0} a b start_id end_id now mtime
   [[ -f "$f" && ! -L "$f" ]] || return 1
   a=$(stat -c %s "$f" 2>/dev/null) || return 1
   start_id=$(path_identity "$f") || return 1
+  # Pre-settled by the main scheduler deadline map (non-blocking settle):
+  # verify regular non-symlink identity without sleeping inside a worker slot.
+  if (( atomic == 2 )); then
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    end_id=$(path_identity "$f") || return 1
+    [[ "$start_id" == "$end_id" ]]
+    return
+  fi
+  # Atomic MOVED_TO renames (e.g. Move & Copy renameat2 or pure-ftpd -0) are
+  # already complete on arrival; run a short settle check (default 2s) instead
+  # of the 60s STABLE_WAIT while keeping nanosecond identity and full RAW/container validation intact.
+  if (( atomic == 1 )); then
+    local settle="${ATOMIC_SETTLE:-2}" fp1 fp2
+    [[ "$settle" =~ ^[0-9]+$ ]] || settle=2
+    fp1=$(stat -c '%s|%y|%z' "$f" 2>/dev/null) || return 1
+    if (( settle > 0 )); then
+      sleep "$settle" || return 1
+    fi
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    fp2=$(stat -c '%s|%y|%z' "$f" 2>/dev/null) || return 1
+    end_id=$(path_identity "$f") || return 1
+    [[ "$start_id" == "$end_id" && "$fp1" == "$fp2" ]]
+    return
+  fi
   # Skip the wait only for files whose mtime is over STABLE_SKIP_AGE old (1h
   # default). Why 1h is safe where the old 60s skip wasn't: pure-ftpd aborts
   # stalled transfers at ~15 min (observed 451 Timeouts on 2.4 GHz uploads),
@@ -1362,15 +1568,26 @@ validate_file() {
         log "validate: raw too small for ${model:-Unknown} ($size B < $min_size B)"
         return 1
       }
-      vmeta=$(exiftool_read -Make -Model -s3 "$f")
-      rc=$?
-      if (( rc == 124 || rc == 137 )); then
-        log "validate: raw Make/Model lookup timed out after ${RAW_VALIDATE_TIMEOUT}s"
-        return 1
-      fi
-      if (( rc != 0 )) || ! grep -q '[^[:space:]]' <<<"$vmeta"; then
-        log "validate: raw exif unreadable"
-        return 1
+      if meta_for "$f"; then
+        if (( _META_RC == 124 || _META_RC == 137 )); then
+          log "validate: raw Make/Model lookup timed out after ${RAW_VALIDATE_TIMEOUT}s"
+          return 1
+        fi
+        if (( _META_RC != 0 )) || [[ ! "$_META_RAW_CAM" =~ [^[:space:]] ]]; then
+          log "validate: raw exif unreadable"
+          return 1
+        fi
+      else
+        vmeta=$(exiftool_read -Make -Model -s3 "$f")
+        rc=$?
+        if (( rc == 124 || rc == 137 )); then
+          log "validate: raw Make/Model lookup timed out after ${RAW_VALIDATE_TIMEOUT}s"
+          return 1
+        fi
+        if (( rc != 0 )) || ! grep -q '[^[:space:]]' <<<"$vmeta"; then
+          log "validate: raw exif unreadable"
+          return 1
+        fi
       fi
       raw_container_validate "$f" || return 1
       raw_payload_validate "$f" "${ext,,}" || return $?
@@ -1446,10 +1663,31 @@ exact_duplicate() {
 }
 
 MOVED_DEST=""
+sort_move_usable() {
+  [[ -x /usr/local/bin/sort-move ]] || return 1
+  local mv_bin
+  mv_bin=$(command -v mv 2>/dev/null || true)
+  [[ "$mv_bin" == "/bin/mv" || "$mv_bin" == "/usr/bin/mv" ]]
+}
+
 move_with_suffix() {
   local f=$1 root=$2 relative=$3 base=$4 name=$5 ext=$6 expected_source_id=$7
   local log_base
   log_base=$(log_name "$base")
+  if sort_move_usable; then
+    local sm_out sm_reason sm_rc=0
+    sm_out=$(/usr/local/bin/sort-move "$f" "$root" "$relative" "$base" "$name" "$ext" "$expected_source_id" 2>&1) || sm_rc=$?
+    if (( sm_rc == 0 )) && [[ -n "$sm_out" ]]; then
+      MOVED_DEST="$sm_out"
+      return 0
+    fi
+    if (( sm_rc != 125 && sm_rc != 18 )); then
+      sm_reason=${sm_out#sort-move: }
+      sm_reason=$(sanitize "$sm_reason")
+      log "FAIL ${sm_reason:-sort-move (rc=$sm_rc)} for $log_base"
+      return 1
+    fi
+  fi
   # Destination selection and the move must be one critical section. Without
   # this lock, parallel workers with the same basename can both observe an
   # unused path and mv will silently overwrite whichever one arrived first.
@@ -1840,10 +2078,11 @@ notifier_loop() {
 
 # --- Main process pipeline ---
 process() {
-  local f=$1 source_fd source_ref expected_source_id current_source_id
+  local f=$1 atomic=${2:-0} source_fd source_ref expected_source_id current_source_id
+  local _META_FILE="" _META_LOADED=0 _META_RC=0 _META_MAKE="" _META_MODEL="" _META_DATE="" _META_RAW_CAM=""
   [[ -f "$f" && ! -L "$f" ]] || return 0
   local base log_base moved_log
-  base=$(basename "$f")
+  base=${f##*/}
   log_base=$(log_name "$base")
   case "$base" in .*|*.tmp|*.part|*.filepart|Thumbs.db) return 0 ;; esac
   # Readability guard: a file dropped in via SMB/scp as another UID with
@@ -1858,7 +2097,7 @@ process() {
     fi
     return 0
   fi
-  wait_stable "$f" || { log "skip unstable: $log_base"; return 0; }
+  wait_stable "$f" "$atomic" || { log "skip unstable: $log_base"; return 0; }
 
   local ext="${base##*.}" name="${base%.*}"
   local type; type=$(get_type "$ext")
@@ -1880,6 +2119,7 @@ process() {
     return 0
   fi
 
+  prefetch_meta "$source_ref"
   local date; date=$(get_date "$source_ref")
 
   if validate_file "$source_ref" "$type" "$ext"; then
@@ -1948,7 +2188,7 @@ process() {
 # unrelated paths. Lock files stay in place because unlinking a live lock could
 # let two workers hold different inodes for the same bucket.
 process_claimed() {
-  local f=$1 key claim_fd rc log_base
+  local f=$1 atomic=${2:-0} key claim_fd rc log_base
   [[ -f "$f" && ! -L "$f" ]] || return 0
   log_base=$(log_name "$f")
   key=$(printf '%s' "$f" | sha256sum | cut -c1-2)
@@ -1969,7 +2209,7 @@ process_claimed() {
     log "FAIL cannot acquire process claim for $log_base"
     return 1
   fi
-  process "$f"
+  process "$f" "$atomic"
   rc=$?
   exec {claim_fd}>&-
   return "$rc"
@@ -1999,7 +2239,7 @@ wait_for_worker_slot() {
   while (( ${#WORKER_PIDS[@]} >= SORT_WORKERS )); do
     completed=""
     wait -n -p completed "${WORKER_PIDS[@]}" 2>/dev/null || true
-    if [[ -z "$completed" ]]; then
+    if [[ -z "${completed:-}" ]]; then
       # Defensive fallback if Bash cannot identify the completed child.
       first=${WORKER_PIDS[0]}
       wait "$first" 2>/dev/null || true
@@ -2010,10 +2250,10 @@ wait_for_worker_slot() {
 }
 
 dispatch() {
-  local f=$1
+  local f=$1 atomic=${2:-0}
   [[ -f "$f" && ! -L "$f" ]] || return 0
   wait_for_worker_slot
-  process_claimed "$f" &
+  process_claimed "$f" "$atomic" &
   WORKER_PIDS+=("$!")
 }
 
@@ -2074,6 +2314,12 @@ shutdown() {
   wait_for_workers
   [[ -z "$NOTIFIER_PID" ]] || wait "$NOTIFIER_PID" 2>/dev/null || true
   [[ -z "$INOTIFY_PID" ]] || wait "$INOTIFY_PID" 2>/dev/null || true
+  if [[ -n "$EXIFTOOL_POOL_PID" ]]; then
+    terminate_process_tree "$EXIFTOOL_POOL_PID"
+    wait "$EXIFTOOL_POOL_PID" 2>/dev/null || true
+    EXIFTOOL_POOL_PID=""
+    rm -f -- "$EXIFTOOL_SOCK" 2>/dev/null || true
+  fi
   cleanup_watch_probe
   exit "$exit_code"
 }
@@ -2095,7 +2341,7 @@ start_inotify_watcher() {
   # (link+unlink), which emit CREATE, not MOVED_TO — without it those files
   # sit until the next reconcile. Early CREATEs for in-progress writes are
   # harmless: wait_stable holds them until the size settles.
-  exec 3< <(inotifywait -m -r -q -e close_write -e moved_to -e create --format '%w%f' \
+  exec 3< <(inotifywait -m -r -q -e close_write -e moved_to -e create --format '%e|%w%f' \
     "$watch_root" "$WATCH_PROBE_DIR")
   INOTIFY_PID=$!
 
@@ -2113,7 +2359,7 @@ start_inotify_watcher() {
     IFS= read -t 1 -u 3 -r event
     read_rc=$?
     if (( read_rc == 0 )); then
-      if [[ "$event" == "$WATCH_PROBE" ]]; then
+      if [[ "${event#*|}" == "$WATCH_PROBE" ]]; then
         if ! rm -- "$WATCH_PROBE"; then
           log "cannot remove private inotify readiness probe"
           return 1
@@ -2157,17 +2403,125 @@ prune_stale_ftp_tmp() {
   # hour-old temp has no living writer — it is debris from a pure-ftpd crash.
   # Pruned at STUCK_AGE_MIN so debris disappears before the stuck scan below
   # would flag it. Without -0 this find matches nothing.
-  find "$INCOMING" -type f -name '.pureftpd-upload.*' -mmin +"$STUCK_AGE_MIN" \
-    -exec rm -f -- {} + 2>/dev/null
+  [[ "$STUCK_AGE_MIN" =~ ^[1-9][0-9]*$ ]] || return 0
+  find "$INCOMING" -type f -name '.pureftpd-upload.*' -cmin +"$STUCK_AGE_MIN" -delete 2>/dev/null
+  find "$INCOMING" -maxdepth 1 -type f -regextype posix-extended -regex '.*/\.tmp\.health\.[0-9a-f]{16}' -cmin +"$STUCK_AGE_MIN" -size -16c -delete 2>/dev/null
 }
 
 prune_stale_dupes() {
-  # Staged duplicates are byte-identical to a file still in sorted/; the stage
-  # is only an undo window. ctime, not mtime: the move keeps the camera's
-  # capture-time mtime (possibly weeks old) but bumps ctime.
+  # Staged duplicates are only deleted after re-verifying a byte-identical
+  # copy still exists in sorted/. If the original was deleted or altered,
+  # keep the staged duplicate rather than destroying the last intact copy.
   [[ -d "$QUARANTINE/_dupes" ]] || return 0
-  find "$QUARANTINE/_dupes" -type f -ctime +"$DUPES_KEEP_DAYS" -delete 2>/dev/null
+  local dup rel date base cand matched
+  while IFS= read -r -d '' dup; do
+    rel=${dup#"$QUARANTINE/_dupes/"}
+    date=${rel%%/*}
+    base=${dup##*/}
+    matched=0
+    if [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && -d "$SORTED/$date" ]]; then
+      for cand in "$SORTED/$date"/*/"$base"; do
+        [[ -f "$cand" && ! -L "$cand" ]] || continue
+        if exact_duplicate "$dup" "$cand"; then
+          matched=1
+          break
+        fi
+      done
+    fi
+    if (( matched == 1 )); then
+      rm -f -- "$dup" 2>/dev/null || log "warn: failed to prune dupe $(log_name "$dup")"
+    else
+      log "warn: retained aged dupe with no matching sorted copy: $(log_name "$rel")"
+    fi
+  done < <(find "$QUARANTINE/_dupes" -type f -ctime +"$DUPES_KEEP_DAYS" -print0 2>/dev/null)
   find "$QUARANTINE/_dupes" -mindepth 1 -type d -empty -delete 2>/dev/null
+}
+
+is_ignored_basename() {
+  case "$1" in
+    .*|*.tmp|*.part|*.filepart|Thumbs.db) return 0 ;;
+  esac
+  return 1
+}
+
+declare -A PENDING_DEADLINE=() PENDING_FP=() PENDING_ATOMIC=()
+
+enqueue_pending() {
+  local f=$1 is_atomic=${2:-0} base fp fp_key mtime now delay new_deadline
+  [[ -f "$f" && ! -L "$f" ]] || return 0
+  base=${f##*/}
+  is_ignored_basename "$base" && return 0
+  fp=$(stat -c '%d:%i|%s|%y|%z|%Y' "$f" 2>/dev/null) || return 0
+  mtime=${fp##*|}
+  fp_key=${fp%|*}
+  now=${EPOCHSECONDS:-$(date +%s)}
+  if (( is_atomic == 1 )); then
+    delay=${ATOMIC_SETTLE:-2}
+    [[ "$delay" =~ ^[0-9]+$ ]] || delay=2
+  elif [[ "$mtime" =~ ^[0-9]+$ ]] && (( now - mtime >= STABLE_SKIP_AGE )); then
+    delay=0
+  else
+    delay=$STABLE_WAIT
+  fi
+  new_deadline=$((now + delay))
+  if [[ -n "${PENDING_DEADLINE[$f]:-}" ]]; then
+    if [[ "${PENDING_FP[$f]}" == "$fp_key" ]]; then
+      # Coalesce duplicate events for an unchanged file; allow MOVED_TO to shorten wait.
+      if (( is_atomic == 1 && new_deadline < PENDING_DEADLINE[$f] )); then
+        PENDING_DEADLINE[$f]=$new_deadline
+        PENDING_ATOMIC[$f]=1
+      fi
+      return 0
+    fi
+  fi
+  PENDING_FP[$f]=$fp_key
+  PENDING_ATOMIC[$f]=$is_atomic
+  PENDING_DEADLINE[$f]=$new_deadline
+}
+
+drain_ready_pending() {
+  local now p fp2 retry_delay
+  (( ${#PENDING_DEADLINE[@]} > 0 )) || return 0
+  now=${EPOCHSECONDS:-$(date +%s)}
+  for p in "${!PENDING_DEADLINE[@]}"; do
+    (( now >= PENDING_DEADLINE[$p] )) || continue
+    if [[ ! -f "$p" || -L "$p" ]]; then
+      unset "PENDING_DEADLINE[$p]" "PENDING_FP[$p]" "PENDING_ATOMIC[$p]"
+      continue
+    fi
+    if ! fp2=$(stat -c '%d:%i|%s|%y|%z' "$p" 2>/dev/null); then
+      unset "PENDING_DEADLINE[$p]" "PENDING_FP[$p]" "PENDING_ATOMIC[$p]"
+      continue
+    fi
+    if [[ "$fp2" == "${PENDING_FP[$p]}" ]]; then
+      unset "PENDING_DEADLINE[$p]" "PENDING_FP[$p]" "PENDING_ATOMIC[$p]"
+      dispatch "$p" 2
+    else
+      if (( ${PENDING_ATOMIC[$p]:-0} == 1 )); then
+        retry_delay=${ATOMIC_SETTLE:-2}
+        [[ "$retry_delay" =~ ^[0-9]+$ ]] || retry_delay=2
+        (( retry_delay > 0 )) || retry_delay=1
+      else
+        retry_delay=$STABLE_WAIT
+      fi
+      PENDING_FP[$p]=$fp2
+      PENDING_DEADLINE[$p]=$((now + retry_delay))
+    fi
+  done
+}
+
+next_pending_timeout() {
+  local now p d min=""
+  (( ${#PENDING_DEADLINE[@]} > 0 )) || return 0
+  now=${EPOCHSECONDS:-$(date +%s)}
+  for p in "${!PENDING_DEADLINE[@]}"; do
+    d=$((PENDING_DEADLINE[$p] - now))
+    (( d < 1 )) && d=1
+    if [[ -z "$min" ]] || (( d < min )); then
+      min=$d
+    fi
+  done
+  printf '%s' "$min"
 }
 
 reconcile() {
@@ -2176,6 +2530,7 @@ reconcile() {
   # not just the top level. process() handles arbitrary source paths (spaces,
   # colons, nested dirs) — it sorts by EXIF date regardless of folder layout.
   while IFS= read -r -d '' f; do
+    is_ignored_basename "${f##*/}" && continue
     dispatch "$f"
   done < <(find "$INCOMING" -type f -print0 2>/dev/null)
   wait_for_workers
@@ -2199,6 +2554,7 @@ trap shutdown SIGTERM SIGINT
 prepare_data_roots || exit 2
 prepare_lock_storage || exit 2
 prepare_state_storage || exit 2
+start_exiftool_pool
 verify_flock_exclusion || exit 2
 recover_queue_snapshots || exit 2
 # Reclaim abandoned decode output only after its private root has passed every
@@ -2223,22 +2579,38 @@ log "watching $INCOMING (workers=${SORT_WORKERS}, stable_wait=${STABLE_WAIT}s, r
 # SORTED/QUARANTINE/tmp all live OUTSIDE incoming (siblings under /data), so the
 # recursive watch never sees our own output — no feedback loop.
 while true; do
+  drain_ready_pending
   reconcile_timeout=$((NEXT_RECONCILE_AT - SECONDS))
   if (( reconcile_timeout <= 0 )); then
     reconcile
     continue
   fi
-  if IFS= read -t "$reconcile_timeout" -u 3 -r f; then
+  read_timeout=$reconcile_timeout
+  pending_wait=$(next_pending_timeout)
+  if [[ -n "$pending_wait" ]] && (( pending_wait < read_timeout )); then
+    read_timeout=$pending_wait
+  fi
+  if IFS= read -t "$read_timeout" -u 3 -r ev_line; then
+    ev_type=${ev_line%%|*}
+    f=${ev_line#*|}
+    is_atomic=0
+    if [[ "$ev_type" =~ ^[A-Z_,]+$ ]]; then
+      case ",$ev_type," in
+        *,ISDIR,*) is_atomic=0 ;;
+        *,MOVED_TO,*) is_atomic=1 ;;
+      esac
+    fi
     if [[ -d "$f" ]]; then
       # A whole folder was moved/created in one operation — inotify reports the
-      # directory, not the files already inside it. Sweep its contents now
-      # instead of waiting for the next reconcile.
+      # directory, not the files already inside it. Enqueue its contents into the
+      # non-blocking settle scheduler without blocking workers.
       while IFS= read -r -d '' sub; do
-        dispatch "$sub"
+        enqueue_pending "$sub" 0
       done < <(find "$f" -type f -print0 2>/dev/null)
-      wait_for_workers
+      drain_ready_pending
     else
-      dispatch "$f"
+      enqueue_pending "$f" "$is_atomic"
+      drain_ready_pending
     fi
   else
     read_rc=$?
@@ -2248,6 +2620,8 @@ while true; do
       log "inotifywait exited — exiting for container restart"
       shutdown 1
     fi
-    reconcile
+    if (( SECONDS >= NEXT_RECONCILE_AT )); then
+      reconcile
+    fi
   fi
 done

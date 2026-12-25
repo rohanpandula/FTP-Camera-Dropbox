@@ -14,7 +14,7 @@
 
 TG_JSON="${TG_JSON:-/mnt/user/appdata/camera-sorter/telegram.json}"
 STATE="${STATE:-/var/lib/ftpdropbox-health/state}"
-BACKUP_STAMP="${BACKUP_STAMP:-/var/lib/ftpdropbox-health/backup.stamp}"
+BACKUP_STAMP="${BACKUP_STAMP:-/mnt/user/appdata/ftpdropbox-health/backup.stamp}"
 CAMERA_INCOMING="${CAMERA_INCOMING:-/mnt/nvmenetworkstorage/FTPDropbox/incoming}"
 # Deliberate cutovers may need containers to remain stopped. This path is
 # intentionally fixed (not environment-configurable) and its private parent
@@ -341,7 +341,22 @@ else
 fi
 
 # --- Alert only on state change ---
+# Command substitution strips trailing newlines from prev; normalize both sides.
+problems=$(printf '%s' "$problems")
 prev=$(cat "$STATE" 2>/dev/null || echo "")
+if [[ -n "${PANEL_HEALTH_FILE:-}" ]]; then
+  panel_dir=${PANEL_HEALTH_FILE%/*}
+  if [[ -d "$panel_dir" && ! -L "$panel_dir" && ! -L "$PANEL_HEALTH_FILE" ]]; then
+    panel_tmp=$(mktemp "${PANEL_HEALTH_FILE}.tmp.XXXXXX" 2>/dev/null || true)
+    if [[ -n "$panel_tmp" ]]; then
+      if printf '%s' "$problems" > "$panel_tmp" && chmod 0644 -- "$panel_tmp"; then
+        mv -f -- "$panel_tmp" "$PANEL_HEALTH_FILE" 2>/dev/null || rm -f -- "$panel_tmp"
+      else
+        rm -f -- "$panel_tmp"
+      fi
+    fi
+  fi
+fi
 if [ -n "$problems" ]; then
   if [ "$problems" != "$prev" ]; then
     if tg "🔴 Camera pipeline problem(s):
