@@ -49,7 +49,7 @@ EXIFTOOL_SOCK="${LOCK_ROOT%/}/exiftool.sock"
 RAW_VALIDATE_TMPDIR="${RAW_VALIDATE_TMPDIR:-}"
 RAW_VALIDATE_TMP_STALE_MIN="${RAW_VALIDATE_TMP_STALE_MIN:-15}"
 NEF_LENS_MASSAGE="${NEF_LENS_MASSAGE:-0}"   # rewrite adapted-lens identity tags on sorted NEFs
-NEF_QUEUE="${NEF_QUEUE:-}"                  # hard-link sorted NEFs here for the nef-watch renderer; empty disables
+NEF_QUEUE="${NEF_QUEUE:-}"                  # copy sorted NEFs here for the nef-watch renderer; empty disables
 PANEL_CONFIG="${PANEL_CONFIG:-/data/.panel/config.json}"  # optional control-panel config; absent = current behavior
 
 log_value() {
@@ -99,6 +99,7 @@ normalize_config_path() {
 INCOMING=$(normalize_config_path "$INCOMING" INCOMING) || exit 2
 SORTED=$(normalize_config_path "$SORTED" SORTED) || exit 2
 QUARANTINE=$(normalize_config_path "$QUARANTINE" QUARANTINE) || exit 2
+while [[ "$NEF_QUEUE" != / && "$NEF_QUEUE" == */ ]]; do NEF_QUEUE=${NEF_QUEUE%/}; done
 LOCK_ROOT=$(normalize_config_path "$LOCK_ROOT" LOCK_ROOT) || exit 2
 [[ -n "$RAW_VALIDATE_TMPDIR" ]] || RAW_VALIDATE_TMPDIR="${LOCK_ROOT}/raw-validate-tmp"
 RAW_VALIDATE_TMPDIR=$(normalize_config_path "$RAW_VALIDATE_TMPDIR" RAW_VALIDATE_TMPDIR) || exit 2
@@ -1410,20 +1411,92 @@ queue_lens_question() {
   return 0
 }
 
+nef_queue_root_ok() {
+  local root
+  [[ -n "$NEF_QUEUE" ]] || return 1
+  root=$(normalize_config_path "$NEF_QUEUE" NEF_QUEUE) || return 1
+  [[ "$root" == "$NEF_QUEUE" ]] || return 1
+  for root in "$SORTED" "$INCOMING" "$QUARANTINE" "$LOCK_ROOT"; do
+    paths_overlap "$root" "$NEF_QUEUE" && return 1
+  done
+  ! path_has_symlink_component "$NEF_QUEUE"
+}
+
+nef_queue_sha() {
+  local result
+  result=$(sha256sum <"$1") || return 1
+  [[ "${result%% *}" =~ ^[a-f0-9]{64}$ ]] || return 1
+  printf '%s' "${result%% *}"
+}
+
+deliver_nef_job() (
+  # One independent inode per input. A private retry record pins the selected
+  # bytes and both roots across restarts. Never infer delivery from age.
+  local job=$1 sorted queue relative base digest f dest source_fd ref stamp tmp stage_fd stage
+  local -a fields
+  [[ -f "$job" && ! -L "$job" ]] || return 1
+  mapfile -d '' -t fields <"$job" || return 1
+  (( ${#fields[@]} == 5 )) || return 1
+  sorted=${fields[0]} queue=${fields[1]} relative=${fields[2]} base=${fields[3]} digest=${fields[4]}
+  [[ "$sorted" == "$SORTED" && "$queue" == "$NEF_QUEUE" &&
+     "$relative" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}/raw$ &&
+     "$base" != */* && "${base,,}" =~ \.(nef|nrw)$ && "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+  nef_queue_root_ok || return 1
+  f="$SORTED/$relative/$base"
+  dest="$NEF_QUEUE/$relative"
+  [[ -f "$f" && ! -L "$f" && "$(path_identity "$SORTED")" == "$SORTED_ID" ]] || return 1
+  path_has_symlink_component "$f" && return 1
+  exec {source_fd}<"$f" || return 1
+  ref="/proc/$BASHPID/fd/$source_fd"
+  stamp=$(stat -Lc '%d:%i:%s:%y:%z' -- "$ref") || return 1
+  [[ "$(stat -c '%d:%i:%s:%y:%z' -- "$f")" == "$stamp" ]] || return 1
+  prepare_data_directory "$dest" nef-queue || return 1
+  cd -P -- "$dest" || return 1
+  [[ "$PWD" == "$dest" ]] || return 1
+  if [[ ! -e "./$base" && ! -L "./$base" ]]; then
+    tmp=$(mktemp -d .nef-copy.XXXXXXXX) || return 1
+    exec {stage_fd}<"$tmp" || return 1
+    stage="/proc/$BASHPID/fd/$stage_fd"
+    [[ -d "$stage" && ! -L "$tmp" && "$(realpath -e -- "$stage")" == "$dest/$tmp" ]] || return 1
+    # Clean through the pinned directory even if its public name changes.
+    trap 'rm -f -- "$stage/payload"; if [[ "$tmp" -ef "$stage" && ! -L "$tmp" ]]; then rmdir -- "$tmp" 2>/dev/null || :; fi' EXIT
+    cp --reflink=auto -- "$ref" "$stage/payload" || return 1
+    [[ -f "$stage/payload" && ! -L "$stage/payload" && ! "$stage/payload" -ef "$ref" &&
+       "$(stat -c %h -- "$stage/payload")" == 1 &&
+       "$(nef_queue_sha "$stage/payload")" == "$digest" ]] || return 1
+    cmp -s -- "$ref" "$stage/payload" || return 1
+    [[ "$(stat -c '%d:%i:%s:%y:%z' -- "$f")" == "$stamp" &&
+       "$(realpath -e -- .)" == "$dest" ]] || return 1
+    mv -nT -- "$stage/payload" "./$base" || return 1
+  fi
+  # A prior run can stop after publication but before dropping the job.
+  # A different entry, dangling link or old two-name link is a visible hold.
+  [[ -f "./$base" && ! -L "./$base" && ! "./$base" -ef "$ref" &&
+     "$(stat -c %h -- "./$base")" == 1 && "$(nef_queue_sha "./$base")" == "$digest" &&
+     "$(stat -c '%d:%i:%s:%y:%z' -- "$f")" == "$stamp" &&
+     "$(realpath -e -- .)" == "$dest" ]] || return 1
+  cmp -s -- "$ref" "./$base" || return 1
+  rm -f -- "$job" || return 1
+  log "nef-queue: independent copy ready, render unconfirmed: $relative/$(log_name "$base")"
+)
+
 queue_nef_for_render() {
-  # Hard-link the sorted NEF into the render queue that the nef-watch
-  # container watches. Links cost no space and keep sorted/ as the only real
-  # home; nef-watch mirrors the queue's relative path into its --out tree, so
-  # the TIFF lands next to the NEF in sorted/. Only NEW files are linked —
-  # the historical library never re-renders.
-  local f=$1 relative=$2 base=$3
+  local f=$1 relative=$2 base=$3 digest pending job
   [[ -n "$NEF_QUEUE" ]] || return 0
   panel_flag nef_render_queue || return 0
-  if mkdir -p "$NEF_QUEUE/$relative" 2>/dev/null \
-    && ln -f "$f" "$NEF_QUEUE/$relative/$base" 2>/dev/null; then
-    :
-  else
-    log "nef-queue link failed: $base"
+  if [[ "$f" != "$SORTED/$relative/$base" || ! -f "$f" || -L "$f" ]] \
+      || path_has_symlink_component "$f" || ! digest=$(nef_queue_sha "$f") \
+      || ! pending=$(mktemp "$QUEUE_DIR/.nef-writer.XXXXXXXX"); then
+    log "nef-queue: cannot record handoff, sorted original retained: $(log_name "$base")"
+    return 0
+  fi
+  job="$QUEUE_DIR/.nef-job.${pending##*.}"
+  if ! printf '%s\0' "$SORTED" "$NEF_QUEUE" "$relative" "$base" "$digest" >"$pending" \
+      || ! mv -nT -- "$pending" "$job" || [[ -e "$pending" ]]; then
+    rm -f -- "$pending"
+    log "nef-queue: cannot save handoff, sorted original retained: $(log_name "$base")"
+  elif ! deliver_nef_job "$job"; then
+    log "nef-queue: handoff pending, keeping original and retrying: $(log_name "$base")"
   fi
   return 0
 }
@@ -1490,13 +1563,26 @@ write_profile_sidecar() {
   return 0
 }
 
-prune_nef_queue() {
-  [[ -n "$NEF_QUEUE" && -d "$NEF_QUEUE" ]] || return 0
-  # ctime, not mtime: SMB drops preserve month-old mtimes, and a fresh hard
-  # link only updates ctime. A week is ample for nef-watch to render; pruning
-  # unpins inodes the user has since deleted from sorted/.
-  find "$NEF_QUEUE" -type f -ctime +7 -delete 2>/dev/null
-  find "$NEF_QUEUE" -mindepth 1 -type d -empty -delete 2>/dev/null
+reconcile_nef_queue() {
+  local job held=0 summary
+  [[ -n "$NEF_QUEUE" ]] || return 0
+  panel_flag nef_render_queue || return 0
+  for job in "$QUEUE_DIR"/.nef-job.*; do
+    [[ -f "$job" ]] || continue
+    if ! deliver_nef_job "$job"; then
+      held=$((held + 1))
+      log "nef-queue: unresolved handoff $(log_name "$job"); check source, destination and free space"
+    fi
+  done
+  # No validated TIFF receipt is available here. A seven-day outage must
+  # never empty the queue. Report the backlog and leave retention to review.
+  if nef_queue_root_ok && [[ -d "$NEF_QUEUE" ]]; then
+    summary=$(set -o pipefail; find "$NEF_QUEUE" -type f \( -iname '*.nef' -o -iname '*.nrw' \) -printf '%C@\n' |
+      awk -v now="$(date +%s)" 'NR==1 || $1 < oldest {oldest=$1}
+        END {printf "copies=%d oldest_seconds=%d", NR, NR ? now-oldest : 0}') || summary="queue inventory unavailable"
+    log "nef-queue: handoffs_pending=$held $summary (render status unknown)"
+  fi
+  return 0
 }
 
 wait_stable() {
@@ -2537,7 +2623,7 @@ reconcile() {
   prune_stale_raw_tmp
   prune_stale_ftp_tmp
   prune_stale_dupes
-  prune_nef_queue
+  reconcile_nef_queue
   # ctime, not mtime: SMB drags preserve the camera's capture-time mtime, so
   # mtime says when the shot was taken, not when the file arrived; ctime is set
   # by the create/write/rename that landed it. On 2026-08-29 04:23:06 the scan
