@@ -14,6 +14,18 @@
 #
 # Install (Unraid): /boot/config/scripts/, cron entry every 2 min.
 
+# Keep this check local. Unraid installs each scheduled job as one file.
+if (( $# == 1 )) && [[ "$1" == --help || "$1" == -h ]]; then
+  printf '%s\n' 'Usage: ftpdropbox-fixperms.sh [--help]' \
+    'With no arguments this can change incoming file ownership and modes and send notifications.' \
+    'This job has no dry-run mode.'
+  exit 0
+fi
+if (( $# != 0 )) || [[ "${DRY_RUN-0}" != 0 ]]; then
+  echo "ftpdropbox-fixperms.sh: no job started. Only --help is supported. This job has no dry-run mode." >&2
+  exit 2
+fi
+
 INCOMING="${INCOMING:-/mnt/nvmenetworkstorage/FTPDropbox/incoming}"
 TG_JSON="${TG_JSON:-/mnt/user/appdata/camera-sorter/telegram.json}"
 LOG="${LOG:-/var/log/ftpdropbox-fixperms.log}"
