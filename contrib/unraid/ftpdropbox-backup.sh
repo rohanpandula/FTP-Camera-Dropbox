@@ -8,6 +8,18 @@
 # Install (Unraid): copy to /boot/config/scripts/, cron via
 # /boot/config/plugins/dynamix/ftpdropbox.cron, then run `update_cron`.
 
+# Keep this check local. Unraid installs each scheduled job as one file.
+if (( $# == 1 )) && [[ "$1" == --help || "$1" == -h ]]; then
+  printf '%s\n' 'Usage: ftpdropbox-backup.sh [--help]' \
+    'With no arguments this copies files to backup storage and may update the backup stamp.' \
+    'This job has no dry-run mode.'
+  exit 0
+fi
+if (( $# != 0 )) || [[ "${DRY_RUN-0}" != 0 ]]; then
+  echo "ftpdropbox-backup.sh: no job started. Only --help is supported. This job has no dry-run mode." >&2
+  exit 2
+fi
+
 SRC="${SRC:-/mnt/nvmenetworkstorage/FTPDropbox}"
 # /mnt/user0 = array-only view: bypasses the ssdcache pool the Media share is
 # cache-enabled onto. Backups must land on parity, not a RAID0 cache.
@@ -64,11 +76,13 @@ prepare_stamp_storage() {
 }
 
 write_stamp() {
-  local stamp_tmp
+  local stamp_tmp completed
+  completed=$(date +%s) && (( completed >= scan_started )) || return 1
   stamp_tmp=$(mktemp "${STAMP}.tmp.XXXXXX") || return 1
   chmod 0600 -- "$stamp_tmp" \
-    && date +%s > "$stamp_tmp" \
-    && mv -f -- "$stamp_tmp" "$STAMP" \
+    && printf '%s\n' "$completed" > "$stamp_tmp" \
+    && touch -m -d "@$scan_cutoff" -- "$stamp_tmp" \
+    && mv -fT -- "$stamp_tmp" "$STAMP" \
     && return 0
   rm -f -- "$stamp_tmp"
   return 1
@@ -133,10 +147,19 @@ prepare_stamp_storage || fail "unsafe backup stamp storage: $STAMP"
 
 # Lock the protected state directory so nightly and catch-up runs cannot overlap.
 exec 9<"${STAMP%/*}" || fail "cannot open backup state directory"
-flock -n 9 || exit 0
+flock -n -E 75 9 || {
+  if [[ $? == 75 ]]; then
+    log "SKIP backup: another camera job holds the lock"
+    exit 0
+  fi
+  fail "cannot acquire backup lock"
+}
 STALE_SECONDS="${STALE_SECONDS:-86400}"
 SKIP_IF_UNCHANGED="${SKIP_IF_UNCHANGED:-0}"
-if [[ ${BACKUP_IF_STALE:-0} == 1 && -f "$STAMP" ]]; then
+# A failed or interrupted reconciliation may have left an incomplete
+# destination even with an unchanged source. Force a retry in that case.
+pending="$STAMP.incomplete"
+if [[ ${BACKUP_IF_STALE:-0} == 1 && -f "$STAMP" && ! -e "$pending" && ! -L "$pending" ]]; then
   last_backup=$(head -c 32 -- "$STAMP")
   if [[ "$last_backup" =~ ^[1-9][0-9]{0,10}$ ]]; then
     age=$(( $(date +%s) - last_backup ))
@@ -148,22 +171,28 @@ fi
 # old and nothing in NVMe sorted/ or quarantine/ (outside _dupes/_trash) changed
 # since $STAMP, exit cleanly without touching /mnt/user0 (keeps array spun down).
 # Leave $STAMP untouched so the once-per-STALE_SECONDS reconciliation still runs.
-if [[ "$SKIP_IF_UNCHANGED" == 1 && -f "$STAMP" && ! -L "$STAMP" ]]; then
+if [[ "$SKIP_IF_UNCHANGED" == 1 && -f "$STAMP" && ! -L "$STAMP" \
+  && ! -e "$pending" && ! -L "$pending" ]]; then
   last_backup=$(head -c 32 -- "$STAMP")
   if [[ "$last_backup" =~ ^[1-9][0-9]{0,10}$ ]]; then
     age=$(( $(date +%s) - last_backup ))
-    if (( age >= 0 && age < STALE_SECONDS )) \
+    # A legacy stamp only recorded completion. Reconcile once before
+    # trusting its replacement as the lower bound for the change scan.
+    if cutoff=$(stat -c %Y -- "$STAMP") \
+      && (( age >= 0 && age < STALE_SECONDS && cutoff > 0 && cutoff < last_backup )) \
       && safe_existing_dir "$SRC/sorted" \
       && safe_existing_dir "$SRC/quarantine"; then
-      changed=$(find "$SRC/sorted" "$SRC/quarantine" \
+      if changed=$(find "$SRC/sorted" "$SRC/quarantine" \
         \( -path "$SRC/quarantine/_dupes" -o -path "$SRC/quarantine/_trash" \) -prune -o \
-        -type f -cnewer "$STAMP" -print -quit 2>/dev/null || true)
-      if [[ -z "$changed" ]]; then
+        -cnewer "$STAMP" -print -quit 2>/dev/null) && [[ -z "$changed" ]]; then
         log "OK — unchanged since last backup (skipped array wakeup)"
         exit 0
       fi
     fi
   fi
+fi
+if [[ ! -d "$pending" || -L "$pending" ]]; then
+  mkdir -m 0700 -- "$pending" || fail "cannot mark backup in progress"
 fi
 log "backup starting"
 
@@ -212,13 +241,19 @@ verify_backup_paths || fail "a source or destination path changed during backup 
 
 # --- The copy. No --delete: files removed from the library stay in the backup,
 # so an accidental (or malicious) mass-delete cannot propagate here. ---
-out=$(rsync -a --stats \
+# --checksum catches equal-size changes with restored mtimes. Unchanged
+# runs can still skip the array. Include arrivals after directory enumeration
+# by overlapping the start of the scan by one second.
+# The stamp contents track completion, its mtime tracks the scan boundary.
+scan_started=$(date +%s) || fail "cannot read backup start time"
+scan_cutoff=$((scan_started - 1))
+out=$(rsync -a --checksum --stats \
   --exclude '.tmp.*' --exclude '.raw-validate-tmp/' --exclude '.notify-queue*' \
   -- "$SORTED_REF/" "$DEST_SORTED_REF/" 2>&1)
 rc=$?
 if [[ $rc -eq 0 ]]; then
   verify_backup_paths || fail "a source or destination path changed during backup; backup stamp was not refreshed"
-  quarantine_out=$(rsync -a --stats \
+  quarantine_out=$(rsync -a --checksum --stats \
     --exclude '.tmp.*' --exclude '.raw-validate-tmp/' --exclude '.notify-queue*' \
     --exclude '/_dupes/' --exclude '/_trash/' \
     -- "$QUARANTINE_REF/" "$DEST_QUARANTINE_REF/" 2>&1)
@@ -231,8 +266,9 @@ case $rc in
     verify_backup_paths || fail "a source or destination path changed during backup; backup stamp was not refreshed"
     xfer=$(printf '%s\n' "$out" | awk -F ': ' \
       '/^Number of regular files transferred: / { total += $2; found = 1 } END { if (found) print total }')
-    log "OK — files transferred: ${xfer:-?}"
     write_stamp || fail "could not update the protected backup stamp $STAMP"
+    rmdir -- "$pending" || log "WARNING: retry marker remains, next run will reconcile"
+    log "OK — files transferred: ${xfer:-?}"
     ;;
   11) fail "disk full or I/O error writing to the array (rsync code 11). Free space now: $(df -h /mnt/user0 | awk 'NR==2 {print $4}')" ;;
   23) fail "rsync reported a partial transfer due to an error (code 23) — check permissions and I/O errors; backup stamp was not refreshed" ;;

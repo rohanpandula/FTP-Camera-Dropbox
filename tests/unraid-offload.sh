@@ -43,6 +43,7 @@ new_env() {
   CASE=$(mktemp -d "$WORK/case.XXXXXX")
   HOT="$CASE/hot"
   COLD="$CASE/cold"
+  export COLD_INDEX="$HOT/.panel/cold-index.json"
   mkdir -p "$HOT/sorted" "$CASE/state"
   chmod 0700 "$CASE/state"
   DF_STATE="$CASE/df.state"
@@ -151,7 +152,7 @@ new_env
 d_sym="2020-02-02"
 mkdir -p "$HOT/sorted/$d_sym/raw"
 printf 'keep-me' > "$HOT/sorted/$d_sym/raw/real.arw"
-ln -s /etc/passwd "$HOT/sorted/$d_sym/raw/badlink"
+ln -s "$HOT/sorted/$d_sym/raw/real.arw" "$HOT/sorted/$d_sym/raw/badlink"
 echo "85 1000000000 850000000" > "$DF_STATE"
 if env \
   HOT_ROOT="$HOT" COLD_ROOT="$COLD" POOL_MOUNT="$HOT" \
@@ -173,6 +174,7 @@ printf 'good-hot-bytes' > "$HOT/sorted/$d_bad/raw/img.arw"
 printf 'corrupt-cold-bytes' > "$COLD/sorted/$d_bad/raw/img.arw"
 echo "85 1000000000 850000000" > "$DF_STATE"
 # Fake sha256sum to force mismatch on alt_file verification too.
+# shellcheck disable=SC2329
 sha256sum() {
   if [[ "$*" == *"_offload_"* ]]; then
     echo "0000000000000000000000000000000000000000000000000000000000000000  fake"
@@ -194,5 +196,213 @@ unset -f sha256sum
 [[ -f "$HOT/sorted/$d_bad/raw/img.arw" ]] || { echo "FAIL: hot file deleted after hash mismatch" >&2; exit 1; }
 grep -q 'hash mismatch' "$LOG"
 echo "PASS: hash mismatch on destination fails closed without deleting hot source"
+
+# Change the first verified file while hashing a later file in the same folder.
+for side in hot cold collision; do
+  new_env
+  d_late=$(make_day "$HOT" 45 "a.arw" "original")
+  make_day "$HOT" 45 "b.arw" "another" >/dev/null
+  folder="sorted/$d_late/raw"
+  case "$side" in
+    hot) target="$HOT/$folder/a.arw" ;;
+    cold) target="$COLD/$folder/a.arw" ;;
+    collision)
+      mkdir -p "$COLD/$folder"
+      printf 'unrelated' > "$COLD/$folder/a.arw"
+      target="$COLD/$folder/a_offload_2.arw"
+      ;;
+  esac
+  # shellcheck disable=SC2329
+  sha256sum() {
+    if [[ ${!#} == "$LATE_TRIGGER" ]]; then
+      printf 'replaced' > "$LATE_TARGET.next"
+      mv -- "$LATE_TARGET.next" "$LATE_TARGET"
+    fi
+    command sha256sum "$@"
+  }
+  export -f sha256sum
+  if run_offload NOW_EPOCH="$NOW_FUTURE" LATE_TRIGGER="$HOT/$folder/b.arw" LATE_TARGET="$target"; then
+    echo "FAIL: verified $side replacement was ignored" >&2
+    exit 1
+  fi
+  unset -f sha256sum
+  grep -q 'verified pair changed during preflight' "$LOG"
+  [[ $(cat "$target") == replaced && -f "$HOT/$folder/a.arw" && -f "$HOT/$folder/b.arw" ]]
+  [[ "$side" == hot || $(cat "$HOT/$folder/a.arw") == original ]]
+  echo "PASS: late $side replacement leaves both hot files in place"
+done
+
+new_env
+d_partial=$(make_day "$HOT" 45 "a.arw" "original")
+# shellcheck disable=SC2329
+find() {
+  if [[ ${!#} == -print0 && "$1" == "$PARTIAL_DIR" ]]; then
+    command find "$@"
+    return 1
+  fi
+  command find "$@"
+}
+export -f find
+if run_offload NOW_EPOCH="$NOW_FUTURE" PARTIAL_DIR="$HOT/sorted/$d_partial"; then
+  echo "FAIL: incomplete file listing allowed deletion" >&2
+  exit 1
+fi
+unset -f find
+grep -q 'incomplete file listing' "$LOG"
+[[ $(cat "$HOT/sorted/$d_partial/raw/a.arw") == original ]]
+echo "PASS: a failed enumeration preserves the hot source"
+
+# Fail with a partial date stream before the first transfer.
+new_env
+d_partial=$(make_day "$HOT" 45 "a.arw" "original")
+# shellcheck disable=SC2329
+find() {
+  command find "$@"
+  if [[ "$1" == "$HOT_ROOT/sorted" ]]; then return 1; fi
+}
+export -f find
+if run_offload NOW_EPOCH="$NOW_FUTURE"; then
+  echo "FAIL: incomplete date scan accepted" >&2
+  exit 1
+fi
+unset -f find
+grep -q 'incomplete date listing' "$LOG"
+[[ ! -e "$COLD" && -f "$HOT/sorted/$d_partial/raw/a.arw" ]]
+echo "PASS: incomplete date listing prevents transfers"
+
+# Inject a failure at the actual rename or unlink with a Python wrapper.
+# This keeps the production code free of test-only callbacks.
+# shellcheck disable=SC2329
+python3() {
+  if [[ $1 != -I || ${3:-} != "$PROBE_FILE" ]]; then
+    command python3 "$@"
+    return
+  fi
+  shift 2
+  command python3 -I -c '
+import errno, os, sys
+src, dst = sys.argv[1:3]
+mode = os.environ["PROBE"]
+rename, unlink = os.rename, os.unlink
+def replace(path):
+    with open(path + ".new", "wb") as out:
+        out.write(b"replaced")
+    os.replace(path + ".new", path)
+def inject_rename(*args, **kwargs):
+    if mode == "swap":
+        replace(src)
+    rename(*args, **kwargs)
+    if mode == "interrupt":
+        os._exit(77)
+    if mode == "disconnect":
+        os.rename = rename
+        rename(dst, dst + ".offline")
+    if mode == "conflict":
+        replace(src)
+        replace(dst)
+    if mode in ("break", "cold_break"):
+        claimed = os.path.join(os.path.dirname(src), ".offload-hold", os.path.basename(src))
+        try:
+            os.open(dst if mode == "cold_break" else claimed, os.O_WRONLY | os.O_NONBLOCK)
+        except BlockingIOError as e:
+            assert e.errno == errno.EAGAIN
+def inject_unlink(*args, **kwargs):
+    if mode == "reuse":
+        replace(src)
+    unlink(*args, **kwargs)
+os.rename, os.unlink = inject_rename, inject_unlink
+if mode in ("writer", "cold_writer"):
+    writer = open(dst if mode == "cold_writer" else src, "ab")
+if mode == "no_lease":
+    import fcntl
+    del fcntl.F_SETLEASE
+exec(sys.stdin.read())
+' "$@"
+}
+export -f python3
+for probe in swap writer cold_writer break cold_break no_lease disconnect conflict interrupt reuse; do
+  new_env
+  d_claim=$(make_day "$HOT" 45 "a.arw" "original")
+  folder="sorted/$d_claim/raw"
+  src="$HOT/$folder/a.arw"
+  dst="$COLD/$folder/a.arw"
+  held="$HOT/$folder/.offload-hold/a.arw"
+  if run_offload NOW_EPOCH="$NOW_FUTURE" PROBE="$probe" PROBE_FILE="$src"; then
+    echo "FAIL: $probe was ignored at retirement" >&2
+    exit 1
+  fi
+  grep -q 'HOLD' "$LOG"
+  case "$probe" in
+    swap|reuse)
+      [[ $(cat "$src") == replaced && $(cat "$dst") == original && ! -e "$held" ]]
+      ;;
+    writer|cold_writer|break|cold_break|no_lease)
+      [[ $(cat "$src") == original && $(cat "$dst") == original && ! -e "$held" ]]
+      case "$probe" in
+        break) grep -q 'source writer requested access' "$LOG" ;;
+        cold_break) grep -q 'destination writer requested access' "$LOG" ;;
+        cold_writer) grep -q 'cannot lease destination' "$LOG" ;;
+        writer|no_lease) grep -q 'cannot lease source' "$LOG" ;;
+      esac
+      ;;
+    disconnect)
+      [[ $(cat "$src") == original && $(cat "$dst.offline") == original && ! -e "$held" ]]
+      ;;
+    conflict|interrupt)
+      [[ $(cat "$held") == original ]]
+      if [[ $probe == conflict ]]; then
+        [[ $(cat "$src") == replaced ]]
+        grep -q 'inspect retained claim' "$LOG"
+      fi
+      if run_offload NOW_EPOCH="$NOW"; then
+        echo "FAIL: interrupted claim was processed on retry" >&2
+        exit 1
+      fi
+      grep -q 'interrupted .offload-hold' "$LOG"
+      [[ $(cat "$held") == original && ! -e "$COLD/$folder/.offload-hold" ]]
+      ;;
+  esac
+  echo "PASS: $probe at final claim preserves all recoverable copies"
+done
+unset -f python3
+
+# Retry a failed claim after a collision without allocating another suffix.
+new_env
+d_retry=$(make_day "$HOT" 45 "a.arw" "original")
+folder="sorted/$d_retry/raw"
+mkdir -p "$COLD/$folder"
+printf 'unrelated' > "$COLD/$folder/a.arw"
+printf 'original' > "$COLD/$folder/a_offload_2.arw"
+for _ in 1 2; do
+  run_offload NOW_EPOCH="$NOW_FUTURE"
+  [[ ! -e "$HOT/sorted/$d_retry" && ! -e "$COLD/$folder/a_offload_3.arw" ]]
+  [[ $(cat "$COLD/$folder/a.arw") == unrelated && $(cat "$COLD/$folder/a_offload_2.arw") == original ]]
+done
+echo "PASS: two clean runs preserve both copies without making another suffix"
+
+new_env
+d_peer=$(make_day "$HOT" 45 "a.arw" "original")
+make_day "$HOT" 45 "a_offload_2.arw" "original" >/dev/null
+folder="sorted/$d_peer/raw"
+mkdir -p "$COLD/$folder"
+printf 'unrelated' > "$COLD/$folder/a.arw"
+run_offload NOW_EPOCH="$NOW_FUTURE"
+[[ ! -e "$HOT/sorted/$d_peer" && $(cat "$COLD/$folder/a.arw") == unrelated ]]
+[[ $(cat "$COLD/$folder/a_offload_2.arw") == original && $(cat "$COLD/$folder/a_offload_3.arw") == original ]]
+echo "PASS: a real source named like a collision suffix always gets its own destination"
+
+# The backup uses the same state directory by default.
+new_env
+day=$(make_day "$HOT" 45 "hold.arw" "photo")
+(
+  exec 7<"$CASE/state"
+  flock -n 7
+  run_offload NOW_EPOCH="$NOW_FUTURE"
+)
+grep -q 'SKIP offload' "$LOG"
+[[ ! -e "$COLD" && -f "$HOT/sorted/$day/raw/hold.arw" ]]
+run_offload NOW_EPOCH="$NOW_FUTURE"
+[[ ! -e "$HOT/sorted/$day" && $(cat "$COLD/sorted/$day/raw/hold.arw") == photo ]]
+echo "PASS: backup lock protects the source until a clean retry"
 
 echo "All Unraid offload tests passed."
