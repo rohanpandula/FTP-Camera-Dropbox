@@ -41,6 +41,11 @@ rsync() {
     touch -- "${destination_operand}fake-copy"
   fi
 
+  if [[ ${FAKE_LATE_PHOTO:-0} == 1 && ! -e "$SRC/sorted/late.arw" ]]; then
+    # Simulate a new arrival after sorted/ was enumerated, before completion.
+    printf 'late-photo\n' > "$SRC/sorted/late.arw"
+    sleep 1
+  fi
   printf 'Number of regular files transferred: 0\n'
   return "${FAKE_RSYNC_RC:-0}"
 }
@@ -62,7 +67,11 @@ du() {
   command du "$@"
 }
 mountpoint() { [[ ${FAKE_UNMOUNTED:-} != "$2" ]]; }
-export -f rsync df du mountpoint
+find() {
+  if [[ ${FAKE_SCAN_FAILURE:-0} == 1 ]]; then return 1; fi
+  command find "$@"
+}
+export -f rsync df du mountpoint find
 
 new_case() {
   CASE_DIR=$(mktemp -d /tmp/backup-test.XXXXXX)
@@ -233,11 +242,11 @@ printf 'photo\n' > "$CASE_DIR/source/sorted/a.arw"
 # Stamp newer than source files -> SKIP_IF_UNCHANGED=1 skips rsync and leaves stamp untouched
 future_ts=$(( $(date +%s) - 60 ))
 touch -d "@$future_ts" "$CASE_DIR/source/sorted/a.arw"
-sleep 1
+sleep 2
 now_ts=$(date +%s)
 printf '%s\n' "$now_ts" > "$CASE_DIR/state/backup.stamp"
 chmod 0600 "$CASE_DIR/state/backup.stamp"
-touch -d "@$now_ts" "$CASE_DIR/state/backup.stamp"
+touch -d "@$((now_ts - 1))" "$CASE_DIR/state/backup.stamp"
 run_backup SKIP_IF_UNCHANGED=1 FAKE_RSYNC_RC=23
 grep -q 'skipped array wakeup' "$CASE_DIR/backup.log"
 grep -qx "$now_ts" "$CASE_DIR/state/backup.stamp"
@@ -247,5 +256,21 @@ printf 'new-photo\n' > "$CASE_DIR/source/sorted/b.arw"
 run_backup SKIP_IF_UNCHANGED=1
 grep -q 'files transferred:' "$CASE_DIR/backup.log"
 echo "PASS: SKIP_IF_UNCHANGED skips array wakeup when idle and runs on new files"
+
+new_case
+run_backup FAKE_LATE_PHOTO=1
+stamp="$CASE_DIR/state/backup.stamp"
+# Compare with sub-second precision, as in the production change scan.
+[[ -n $(find "$CASE_DIR/source/sorted/late.arw" -cnewer "$stamp" -print -quit) ]]
+[[ $(cat "$stamp") -ge $(stat -c %Z "$CASE_DIR/source/sorted/late.arw") ]]
+run_backup SKIP_IF_UNCHANGED=1
+[[ $(grep -c 'files transferred:' "$CASE_DIR/backup.log") == 2 ]]
+echo "PASS: an arrival during transfer forces the next scheduled scan"
+
+new_case
+run_backup
+run_backup SKIP_IF_UNCHANGED=1 FAKE_SCAN_FAILURE=1
+[[ $(grep -c 'files transferred:' "$CASE_DIR/backup.log") == 2 ]]
+echo "PASS: an unreadable change scan cannot justify skipping a backup"
 
 echo "All Unraid backup tests passed."

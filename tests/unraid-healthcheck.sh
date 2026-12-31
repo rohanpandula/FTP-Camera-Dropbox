@@ -265,4 +265,55 @@ run_check FAKE_FTP_LOG_FILE="$CASE_DIR/ftp.log" 2>/dev/null
 [[ "$(cat "$CASE_DIR/link-target")" == "sentinel" ]]
 echo "PASS: a symlinked fingerprint file sends nothing and is never written through"
 
+stale_stamp() {
+  printf '%s\n' "$(( $(date +%s) - $1 * 3600 ))" > "$CASE_DIR/state/backup.stamp"
+}
+
+new_case
+for hours in 27 28 29; do
+  stale_stamp "$hours"
+  run_check PANEL_HEALTH_FILE="$CASE_DIR/panel.txt"
+  grep -q "not completed in ${hours}h" "$CASE_DIR/panel.txt"
+done
+[[ $(grep -c -- 'chat_id=' "$CURL_LOG") -eq 1 ]]
+grep -q 'not completed in 27h' "$CURL_LOG"
+stale_stamp 0
+run_check
+run_check
+[[ $(grep -c -- 'chat_id=' "$CURL_LOG") -eq 2 ]]
+[[ $(grep -c 'pipeline recovered' "$CURL_LOG") -eq 1 ]]
+echo "PASS: elapsed hours update the panel but send one incident and one recovery"
+
+new_case
+stale_stamp 27
+run_check FAKE_CURL_RC=7 || true
+[[ ! -s "$CASE_DIR/state/health.state" ]]
+stale_stamp 28
+run_check
+stale_stamp 29
+run_check
+[[ $(grep -c -- 'chat_id=' "$CURL_LOG") -eq 2 ]]
+grep -q 'not completed in 28h' "$CASE_DIR/state/health.state"
+stale_stamp 0
+run_check 'FAKE_CURL_BODY={"ok":false}' || true
+[[ -s "$CASE_DIR/state/health.state" ]]
+run_check
+run_check
+[[ $(grep -c 'pipeline recovered' "$CURL_LOG") -eq 2 ]]
+[[ ! -s "$CASE_DIR/state/health.state" ]]
+echo "PASS: failed sends retry for both stale backup and recovery"
+
+new_case
+stale_stamp 27
+run_check
+stale_stamp 28
+run_check FAKE_FTP_LISTEN_RC=1
+stale_stamp 29
+run_check FAKE_FTP_LISTEN_RC=1
+[[ $(grep -c -- 'chat_id=' "$CURL_LOG") -eq 2 ]]
+grep -q 'nothing listens on :21' "$CURL_LOG"
+run_check
+[[ $(grep -c -- 'chat_id=' "$CURL_LOG") -eq 3 ]]
+echo "PASS: independent FTP failures and changes are still reported"
+
 echo "All Unraid healthcheck tests passed."

@@ -12,6 +12,18 @@
 # Install (Unraid): copy to /boot/config/scripts/, cron via
 # /boot/config/plugins/dynamix/ftpdropbox.cron, then run `update_cron`.
 
+# Keep this check local. Unraid installs each scheduled job as one file.
+if (( $# == 1 )) && [[ "$1" == --help || "$1" == -h ]]; then
+  printf '%s\n' 'Usage: ftpdropbox-healthcheck.sh [--help]' \
+    'With no arguments this checks services, may restart them and may send notifications.' \
+    'This job has no dry-run mode.'
+  exit 0
+fi
+if (( $# != 0 )) || [[ "${DRY_RUN-0}" != 0 ]]; then
+  echo "ftpdropbox-healthcheck.sh: no job started. Only --help is supported. This job has no dry-run mode." >&2
+  exit 2
+fi
+
 TG_JSON="${TG_JSON:-/mnt/user/appdata/camera-sorter/telegram.json}"
 STATE="${STATE:-/var/lib/ftpdropbox-health/state}"
 BACKUP_STAMP="${BACKUP_STAMP:-/mnt/user/appdata/ftpdropbox-health/backup.stamp}"
@@ -357,8 +369,14 @@ if [[ -n "${PANEL_HEALTH_FILE:-}" ]]; then
     fi
   fi
 fi
+# Compare the incident, not the ticking display value. Normalize both sides
+# so an already accepted alert from an older installation stays acknowledged.
+# The panel and the last successful notification keep the exact age.
+incident_key() {
+  sed -E 's/^(• nightly backup has not completed in )[0-9]+h( — cron dead, or backup failing before the stamp)$/\1<hours>\2/' <<< "$1"
+}
 if [ -n "$problems" ]; then
-  if [ "$problems" != "$prev" ]; then
+  if [[ "$(incident_key "$problems")" != "$(incident_key "$prev")" ]]; then
     if tg "🔴 Camera pipeline problem(s):
 $problems"; then
       commit_state "$problems"

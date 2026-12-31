@@ -324,6 +324,7 @@ _SQLITE_BUCKETS = frozenset(
         "retained_assets",
         "completed_deletes",
         "reconcile_cursors",
+        "discovery_cursor",
     }
 )
 _SQLITE_LOCK = threading.RLock()
@@ -1174,10 +1175,10 @@ async def _prune_retained_assets(visible_assets: set[str], listing_complete: boo
     pruned = retained.intersection(visible_assets | active_publications)
     if pruned == retained:
         return
-    _RETAINED_ASSETS.clear()
-    _RETAINED_ASSETS.update(pruned)
     try:
         _save_state({"retained_assets": sorted(pruned)}, base_state=state)
+        _RETAINED_ASSETS.clear()
+        _RETAINED_ASSETS.update(pruned)
     except Exception as exc:
         log.warning("Could not prune retained-asset receipts: %s", exc)
 
@@ -1555,8 +1556,26 @@ def _load_reconcile_cursor(
     return _validated_next_page_url(endpoint, url, endpoint)
 
 
+def _save_listing_progress(
+    updates: dict, account_id: str, assets: list[str], state: dict
+) -> None:
+    """Commit retryable jobs with the cursor, before any in-memory admission."""
+    if assets:
+        pending = _pending_downloads(strict=True)
+        published = _retained_assets(strict=True)
+        published.update(_pending_deletes(strict=True))
+        published.update(_completed_deletes(strict=True))
+        for asset in assets:
+            if asset not in published:
+                pending.setdefault(asset, account_id)
+        updates["pending_downloads"] = pending
+    # Both state backends commit bucket changes together. The compatibility
+    # JSON field for a legacy file-list cursor is written last in SQLite mode.
+    _save_state(updates, base_state=state)
+
+
 def _save_reconcile_cursor(
-    url: str | None, account_id: str, folder_id: str
+    url: str | None, account_id: str, folder_id: str, assets: list[str] | None = None
 ) -> None:
     state = _load_state(strict=True)
     raw = state.get("reconcile_cursors")
@@ -1581,7 +1600,7 @@ def _save_reconcile_cursor(
             "account_id": account_id,
             "folder_id": folder_id,
         }
-    _save_state(updates, base_state=state)
+    _save_listing_progress(updates, account_id, assets or [], state)
 
 
 async def _process_reconcile_jobs(jobs: list[tuple[str, str]]) -> int:
@@ -1642,153 +1661,195 @@ def _reconcile_folder_ids() -> list[str]:
     return []
 
 
+def _discovery_id(value) -> bool:
+    return (
+        isinstance(value, str) and value not in (".", "..")
+        and re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", value) is not None
+    )
+
+
+def _discovery_resume(state: dict, account: str, root: str) -> dict:
+    cursor = state.get("discovery_cursor", {})
+    if cursor == {}:
+        return {}
+    if not isinstance(cursor, dict):
+        raise ValueError("invalid discovery cursor")
+    if cursor.get("account") != account or cursor.get("root") != root:
+        raise ValueError("discovery scope changed")
+    dates = cursor.get("dates")
+    if not isinstance(dates, list) or len(dates) > CFG["reconcile_recent_dates"]:
+        raise ValueError("invalid saved date window")
+    for date in dates:
+        if (
+            not isinstance(date, dict)
+            or not _discovery_id(date.get("id"))
+            or any(not isinstance(date.get(k), str) or len(date[k]) > 256
+                   for k in ("name", "updated_at"))
+        ):
+            raise ValueError("invalid saved date entry")
+    for key in ("mid", "leaf"):
+        if key in cursor and not _discovery_id(cursor[key]):
+            raise ValueError("invalid saved child ID")
+    if ("root_url" not in cursor and not dates) or (
+        "leaf" in cursor and "mid" not in cursor
+    ):
+        raise ValueError("incomplete saved discovery position")
+    folders = {
+        "root_url": root,
+        "date_url": dates[0]["id"] if dates else None,
+        "mid_url": cursor.get("mid"),
+    }
+    for key, folder in folders.items():
+        if key not in cursor:
+            continue
+        link = cursor[key]
+        if not folder or not isinstance(link, str) or not 0 < len(link) <= 8192:
+            raise ValueError("invalid saved discovery URL")
+        endpoint = f"{FRAMEIO_API}/accounts/{account}/folders/{folder}/children"
+        _validated_next_page_url(endpoint, link, endpoint)
+    return cursor
+
+
 async def _list_folder_children_bounded(
     client: httpx.AsyncClient,
     account_id: str,
     folder_id: str,
     *,
+    start: str | None = None,
     max_pages: int = 20,
-) -> tuple[list[dict] | None, str | None]:
-    """List child items of a Frame.io folder with pagination and loop guards."""
+) -> tuple[list[dict], str | None, str | None]:
+    """Return validated items, the unvisited page (if any), and a failure."""
     endpoint = f"{FRAMEIO_API}/accounts/{account_id}/folders/{folder_id}/children"
-    url = endpoint
-    params: dict | None = {"page_size": 100}
+    url = _validated_next_page_url(endpoint, start, endpoint) if start else endpoint
+    params = None if start else {"page_size": 100}
     seen_urls = {url}
     items: list[dict] = []
     for _ in range(max_pages):
         resp = await _frameio_get_with_retry(client, url, params=params, timeout=30)
         if resp.status_code != 200:
-            return None, (
-                f"HTTP {resp.status_code} listing children of {folder_id[:8]}…: "
-                f"{resp.text[:200]}"
-            )
+            return items, None, f"HTTP {resp.status_code} listing children of {folder_id[:8]}…"
         try:
             body = resp.json()
-            if not isinstance(body, dict):
-                raise ValueError("children response must be an object")
-            data = body.get("data")
-            if not isinstance(data, list):
-                raise ValueError("children data must be an array")
-            links = body.get("links") if "links" in body else {}
-            if not isinstance(links, dict):
-                raise ValueError("children links must be an object")
-            next_link = links.get("next")
-            if next_link is not None and (
-                not isinstance(next_link, str) or not next_link.strip()
-            ):
-                raise ValueError("children next link is invalid")
-            for item in data:
-                if not isinstance(item, dict):
-                    raise ValueError("children items must be objects")
-            items.extend(data)
-        except (TypeError, ValueError, json.JSONDecodeError) as exc:
-            return None, f"malformed children response for {folder_id[:8]}…: {exc}"
-        if next_link is None:
-            return items, None
-        try:
-            next_url = _validated_next_page_url(url, next_link, endpoint)
-        except ValueError as exc:
-            return None, f"invalid children pagination for {folder_id[:8]}…: {exc}"
-        if next_url in seen_urls:
-            return None, f"children pagination loop for {folder_id[:8]}…"
-        seen_urls.add(next_url)
-        url = next_url
-        params = None
-    return items, None
+            _, next_link, _ = _parse_listing_page(body)
+            for item in body["data"]:
+                if item.get("type") not in ("file", "folder") or not _discovery_id(item.get("id")):
+                    raise ValueError("unsupported discovery entry or invalid ID")
+            items.extend(body["data"])
+            if next_link is None:
+                return items, None, None
+            url = _validated_next_page_url(url, next_link, endpoint)
+            if len(url) > 8192 or url in seen_urls:
+                raise ValueError("excessive or repeated pagination link")
+            seen_urls.add(url)
+            params = None
+        except (TypeError, ValueError) as exc:
+            return items, None, f"invalid children response for {folder_id[:8]}…: {exc}"
+    return items, url, None
 
 
 async def _discover_recent_c2c_folders(
     client: httpx.AsyncClient,
     account_id: str,
     root_folder_id: str,
+    *,
+    checkpoint: dict | None = None,
 ) -> tuple[list[str], list[str], bool, str | None]:
-    """Walk Cloud_Devices -> newest N date folders -> camera leaf folders."""
-    date_children, err = await _list_folder_children_bounded(
-        client, account_id, root_folder_id
-    )
-    if date_children is None:
-        return [], [], False, err
+    """Walk a bounded date window. Only a single exhaustive walk can prune."""
+    files: list[str] = []
+    leaves: list[str] = []
+    try:
+        resume = _discovery_resume(_load_state(strict=True), account_id, root_folder_id)
+    except ValueError:
+        return [], [], False, "invalid discovery checkpoint; restarting next cycle"
+    complete = not resume
+    first_error = None
+    limit = CFG["reconcile_recent_dates"]
+    dates = list(resume.get("dates", []))
 
-    direct_files: list[str] = []
-    date_folders: list[dict] = []
-    for item in date_children:
-        item_type = item.get("type")
-        item_id = item.get("id")
-        if not isinstance(item_id, str) or not item_id or len(item_id) > 200:
-            continue
-        if item_type == "file":
-            direct_files.append(item_id)
-        elif item_type == "folder":
-            date_folders.append(item)
+    def pause(**fields):
+        if checkpoint is not None:
+            checkpoint.update(account=account_id, root=root_folder_id, dates=dates, **fields)
+        return files, leaves, False, first_error
 
-    # Newest capture dates first; Frame.io names these YYYY_MM_DD and updates
-    # updated_at when cameras upload.
-    date_folders.sort(
-        key=lambda item: (str(item.get("updated_at") or ""), str(item.get("name") or "")),
-        reverse=True,
-    )
-    selected_dates = date_folders[: CFG["reconcile_recent_dates"]]
-
-    leaf_folders: list[str] = []
-    # Only an exhaustive date-folder walk is complete for receipt pruning.
-    complete = len(date_folders) <= CFG["reconcile_recent_dates"]
-    first_err: str | None = None
-
-    def _add_leaf(fid: str) -> None:
-        if fid not in leaf_folders and len(leaf_folders) < 16:
-            leaf_folders.append(fid)
-
-    for date_item in selected_dates:
-        date_id = date_item["id"]
-        if _RECONCILE_PACE_SECONDS > 0:
+    async def children(folder, key):
+        if key != "root_url" and _RECONCILE_PACE_SECONDS > 0:
             await asyncio.sleep(_RECONCILE_PACE_SECONDS)
-        mid_children, err = await _list_folder_children_bounded(
-            client, account_id, date_id
+        rows, more, err = await _list_folder_children_bounded(
+            client, account_id, folder, start=resume.get(key)
         )
-        if mid_children is None:
-            complete = False
-            first_err = first_err or err
-            continue
-        mid_subfolders: list[str] = []
-        for mid in mid_children:
-            mid_type = mid.get("type")
-            mid_id = mid.get("id")
-            if not isinstance(mid_id, str) or not mid_id or len(mid_id) > 200:
-                continue
-            if mid_type == "file":
-                direct_files.append(mid_id)
-            elif mid_type == "folder":
-                mid_subfolders.append(mid_id)
-        if not mid_subfolders:
-            _add_leaf(date_id)
-            continue
-        for mid_id in mid_subfolders:
-            if len(leaf_folders) >= 16:
-                break
-            if _RECONCILE_PACE_SECONDS > 0:
-                await asyncio.sleep(_RECONCILE_PACE_SECONDS)
-            cam_children, err = await _list_folder_children_bounded(
-                client, account_id, mid_id
-            )
-            if cam_children is None:
-                complete = False
-                first_err = first_err or err
-                continue
-            has_cam_subfolder = False
-            for cam in cam_children:
-                cam_type = cam.get("type")
-                cam_id = cam.get("id")
-                if not isinstance(cam_id, str) or not cam_id or len(cam_id) > 200:
-                    continue
-                if cam_type == "file":
-                    direct_files.append(cam_id)
-                elif cam_type == "folder":
-                    has_cam_subfolder = True
-                    _add_leaf(cam_id)
-            if not has_cam_subfolder:
-                _add_leaf(mid_id)
+        files.extend(row["id"] for row in rows if row["type"] == "file")
+        return [row for row in rows if row["type"] == "folder"], more, err
 
-    return direct_files, leaf_folders, complete, first_err
+    # Carry at most the newest N names across root pages. Choosing a new N
+    # per page would silently widen the configured discovery window.
+    if not resume or "root_url" in resume:
+        folders, more, err = await children(root_folder_id, "root_url")
+        if err:
+            return files, [], False, err
+        for item in folders:
+            dates.append({
+                "id": item["id"],
+                "name": str(item.get("name") or "")[:256],
+                "updated_at": str(item.get("updated_at") or "")[:256],
+            })
+        dates.sort(key=lambda d: (d["updated_at"], d["name"]), reverse=True)
+        complete = complete and len(dates) <= limit
+        dates = dates[:limit]
+        if more:
+            return pause(root_url=more)
+
+    # Resume by ID so a changed folder order cannot turn an index into a
+    # different camera. Missing positions force an incomplete restart.
+    while dates:
+        day = dates[0]["id"]
+        if len(leaves) >= 16:
+            return pause()
+        mids, date_next, err = await children(day, "date_url")
+        if err:
+            complete = False
+            first_error = first_error or err
+        else:
+            ids = [mid["id"] for mid in mids]
+            if not ids and not date_next and day not in leaves:
+                leaves.append(day)
+            if "mid" in resume:
+                if resume["mid"] not in ids:
+                    return files, leaves, False, "saved camera branch moved"
+                ids = ids[ids.index(resume["mid"]):]
+            for mid in ids:
+                position = {"mid": mid}
+                if "date_url" in resume:
+                    position["date_url"] = resume["date_url"]
+                if len(leaves) >= 16:
+                    return pause(**position)
+                cams, mid_next, err = await children(mid, "mid_url")
+                if err:
+                    complete = False
+                    first_error = first_error or err
+                else:
+                    camera_ids = [cam["id"] for cam in cams]
+                    if not camera_ids and not mid_next:
+                        camera_ids = [mid]
+                    if "leaf" in resume:
+                        if resume["leaf"] not in camera_ids:
+                            return files, leaves, False, "saved camera folder moved"
+                        camera_ids = camera_ids[camera_ids.index(resume["leaf"]):]
+                    for camera in camera_ids:
+                        if camera in leaves:
+                            continue
+                        if len(leaves) >= 16:
+                            if "mid_url" in resume:
+                                position["mid_url"] = resume["mid_url"]
+                            return pause(**position, leaf=camera)
+                        leaves.append(camera)
+                    if mid_next:
+                        return pause(**position, mid_url=mid_next)
+                resume = {k: v for k, v in resume.items() if k == "date_url"}
+            if date_next:
+                return pause(date_url=date_next)
+        dates.pop(0)
+        resume = {}
+    return files, leaves, complete, first_error
 
 
 async def _sweep_folder(
@@ -1835,7 +1896,7 @@ async def _sweep_folder(
                     "Reconcile cursor expired with HTTP %d; restarting from folder root",
                     resp.status_code,
                 )
-                _save_reconcile_cursor(None, account_id, folder_id)
+                _save_reconcile_cursor(None, account_id, folder_id, orphans)
                 url = endpoint
                 params = {"page_size": 100}
                 resumed = False
@@ -1856,7 +1917,7 @@ async def _sweep_folder(
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             log.error("Reconcile: malformed listing page: %s", exc)
             try:
-                _save_reconcile_cursor(url, account_id, folder_id)
+                _save_reconcile_cursor(url, account_id, folder_id, orphans)
             except Exception:
                 log.exception("Could not preserve reconcile cursor after malformed page")
             await notify_failure(
@@ -1873,7 +1934,7 @@ async def _sweep_folder(
             listing_complete = not resumed
             if resumed:
                 try:
-                    _save_reconcile_cursor(None, account_id, folder_id)
+                    _save_reconcile_cursor(None, account_id, folder_id, orphans)
                 except Exception:
                     log.exception("Could not clear completed reconcile cursor")
             break
@@ -1904,9 +1965,12 @@ async def _sweep_folder(
             or time.monotonic() >= deadline
         ):
             try:
-                _save_reconcile_cursor(next_url, account_id, folder_id)
+                _save_reconcile_cursor(next_url, account_id, folder_id, orphans)
             except Exception:
                 log.exception("Could not persist bounded reconcile cursor")
+                # Do not advance a parent discovery position or claim that
+                # the next cycle can resume when the retry jobs were not saved.
+                raise
             log.warning(
                 "Reconcile budget reached after %d page(s)/%d item(s); "
                 "resuming next cycle",
@@ -1956,10 +2020,11 @@ async def reconcile_once() -> int:
         async with _http_client() as client:
             await get_token(client)
             sweep_ids: list[str] = []
+            checkpoint: dict = {}
             if root_folder_id:
                 direct_files, discovered_folders, disc_complete, disc_err = (
                     await _discover_recent_c2c_folders(
-                        client, account_id, root_folder_id
+                        client, account_id, root_folder_id, checkpoint=checkpoint
                     )
                 )
                 orphans.extend(direct_files)
@@ -2005,6 +2070,14 @@ async def reconcile_once() -> int:
                 listing_complete = listing_complete and folder_complete
                 if folder_err:
                     list_errors.append(folder_err)
+
+            if root_folder_id and (checkpoint or state.get("discovery_cursor", {}) != {}):
+                _save_listing_progress(
+                    {"discovery_cursor": checkpoint}, account_id, orphans,
+                    _load_state(strict=True)
+                )
+                if checkpoint:
+                    log.info("Camera discovery incomplete; saved progress without pruning receipts")
 
     except Exception as exc:
         listing_complete = False
@@ -2400,6 +2473,11 @@ def _validate_durable_state_semantics() -> None:
     _completed_deletes(strict=True)
     _retained_assets(strict=True)
     _pending_publications(strict=True)
+    _discovery_resume(
+        state,
+        CFG["c2c_account_id"] or state.get("c2c_account_id"),
+        CFG["c2c_root_folder_id"] or root_folder,
+    )
     cursor = state.get("reconcile_cursor", {})
     if cursor not in ({}, None):
         if not isinstance(cursor, dict):

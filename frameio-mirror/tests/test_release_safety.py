@@ -500,7 +500,14 @@ class FrameioReleaseSafetyTests(unittest.IsolatedAsyncioTestCase):
             )
             first_client = CursorListingClient(total_pages=4)
             second_client = CursorListingClient(total_pages=4)
-            process = AsyncMock(return_value="ok")
+
+            async def complete(_account_id, asset_id):
+                # Simulate successful publication acknowledging the durable
+                # pending job. Admission alone no longer retires the job.
+                await app._clear_pending_download(asset_id)
+                return "ok"
+
+            process = AsyncMock(side_effect=complete)
             with (
                 patch.object(
                     app.httpx,
@@ -525,6 +532,7 @@ class FrameioReleaseSafetyTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(second_client.urls[0].endswith("?after=2"))
             self.assertEqual(final_state["reconcile_cursor"], {})
             self.assertEqual(final_state["retained_assets"], ["receipt"])
+            self.assertEqual(final_state.get("pending_downloads", {}), {})
             self.assertEqual(process.await_count, 4)
 
     async def test_frameio_worker_semaphore_bounds_inner_processing(self):
