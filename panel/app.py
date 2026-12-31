@@ -108,7 +108,7 @@ DEFAULT_CONFIG = {
     ],
 }
 
-_config_lock = threading.Lock()
+_config_lock = threading.RLock()
 _thumb_gate = threading.Semaphore(2)  # bound concurrent decoders, not just file size
 _thumb_inflight_lock = threading.Lock()
 _thumb_inflight: dict[str, threading.Lock] = {}
@@ -171,13 +171,15 @@ def noclobber_move(src: Path, dest_dir: Path, name: str, tag: str) -> Path:
 
 # ---------------------------------------------------------------- config ----
 
-def load_config() -> dict:
+def _read_config() -> dict:
+    if CONFIG_PATH.is_symlink():
+        raise ValueError("config.json must be a regular file")
     try:
         with open(CONFIG_PATH) as f:
             cfg = json.load(f)
-        validate_config(cfg)
-    except Exception:
+    except FileNotFoundError:
         return json.loads(json.dumps(DEFAULT_CONFIG))
+    validate_config(cfg, check_available=False)
     # Forward-fill: configs written by an older panel lack newer keys
     # (lens_presets, ask_timeout_hours). Defaults apply until the next save
     # persists them.
@@ -187,6 +189,15 @@ def load_config() -> dict:
     # too: the sorter treats a missing switch as on, so the UI must say so.
     cfg["features"] = {**DEFAULT_CONFIG["features"], **cfg["features"]}
     return cfg
+
+
+def load_config() -> dict:
+    # Background consumers keep their historical fallback. Saves must never
+    # merge a partial request into that fallback over an unreadable file.
+    try:
+        return _read_config()
+    except (ValueError, OSError, RuntimeError):
+        return json.loads(json.dumps(DEFAULT_CONFIG))
 
 
 def save_config(cfg: dict) -> None:
@@ -208,7 +219,7 @@ def save_config(cfg: dict) -> None:
             raise
 
 
-def validate_config(cfg: dict) -> None:
+def validate_config(cfg: dict, *, check_available=True, existing=()) -> None:
     if not isinstance(cfg, dict):
         raise ValueError("config must be an object")
     feats = cfg.get("features", {})
@@ -268,7 +279,7 @@ def validate_config(cfg: dict) -> None:
     if not isinstance(wf, list) or len(wf) > 8:
         raise ValueError("watched_folders must be a list of at most 8 paths")
     for p in wf:
-        validate_watch_folder(p)
+        validate_watch_folder(p, check_available=check_available and p not in existing)
 
     ps = cfg.get("profile_sidecars", [])
     if not isinstance(ps, list) or len(ps) > 16:
@@ -328,7 +339,7 @@ def validate_config(cfg: dict) -> None:
         raise ValueError(f"unknown config fields {sorted(extra)}")
 
 
-def validate_watch_folder(p: str) -> Path:
+def validate_watch_folder(p: str, *, check_available=True) -> Path:
     if not isinstance(p, str) or not p.startswith("/"):
         raise ValueError("watched folder must be an absolute path under /data")
     resolved = Path(p).resolve()
@@ -338,7 +349,7 @@ def validate_watch_folder(p: str) -> Path:
         if resolved == res or str(resolved).startswith(str(res) + os.sep) \
                 or str(res).startswith(str(resolved) + os.sep):
             raise ValueError(f"{p}: overlaps the pipeline directory {res.name}/")
-    if not resolved.is_dir():
+    if check_available and not resolved.is_dir():
         raise ValueError(f"{p}: folder does not exist yet — create it first")
     return resolved
 
@@ -776,13 +787,10 @@ def api_thumb(f: str):
 
 @app.get("/api/config")
 def api_config_get():
-    cfg, invalid = load_config(), False
-    if CONFIG_PATH.exists():
-        try:
-            with open(CONFIG_PATH) as f:
-                validate_config(json.load(f))
-        except Exception:
-            invalid = True  # UI warns: showing defaults, next save rewrites the file
+    try:
+        cfg, invalid = _read_config(), False
+    except (ValueError, OSError, RuntimeError):
+        cfg, invalid = DEFAULT_CONFIG, True
     return no_store({**cfg, "_invalid": invalid})
 
 
@@ -792,17 +800,30 @@ async def api_config_put(request: Request):
         body = await request.json()
     except Exception:
         return err("invalid JSON")
-    merged = load_config()
+    if not isinstance(body, dict):
+        return err("config update must be an object")
+    with _config_lock:
+        return _merge_config(body)
+
+
+def _merge_config(body):
+    try:
+        merged = _read_config()
+    except (ValueError, OSError, RuntimeError):
+        return err("Cannot read saved config.json. Repair or restore it before saving.", 409)
+    existing = merged["watched_folders"]
     # Features merge per-key so two quick toggles can't revert each other;
     # rules and folders are whole-list edits by design.
-    if isinstance(body.get("features"), dict):
+    if "features" in body and not isinstance(body["features"], dict):
+        return err("features must be an object")
+    if "features" in body:
         merged["features"] = {**merged.get("features", {}), **body["features"]}
     for k in ("lens_rules", "watched_folders", "ask_timeout_hours", "lens_presets", "profile_sidecars"):
         if k in body:
             merged[k] = body[k]
     try:
-        validate_config(merged)
-    except ValueError as exc:
+        validate_config(merged, existing=existing)
+    except (ValueError, OSError, RuntimeError) as exc:
         return err(str(exc))
     save_config(merged)
     log.info("config saved: features=%s rules=%d watched=%d",
@@ -1355,19 +1376,19 @@ def funnel_once():
     for folder in cfg.get("watched_folders", []):
         try:
             root = validate_watch_folder(folder)
-        except ValueError:
-            continue
-        for entry in os.scandir(root):
-            try:
-                if not entry.is_file(follow_symlinks=False) or entry.name.startswith("."):
+            for entry in os.scandir(root):
+                try:
+                    if not entry.is_file(follow_symlinks=False) or entry.name.startswith("."):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    if now - st.st_mtime < 60:  # let SMB copies settle; sorter re-validates anyway
+                        continue
+                    dest = noclobber_move(Path(entry.path), INCOMING, entry.name, "w")
+                    log.info("funnel: %s/%s -> incoming/%s", root.name, entry.name, dest.name)
+                except OSError:
                     continue
-                st = entry.stat(follow_symlinks=False)
-                if now - st.st_mtime < 60:  # let SMB copies settle; sorter re-validates anyway
-                    continue
-                dest = noclobber_move(Path(entry.path), INCOMING, entry.name, "w")
-                log.info("funnel: %s/%s -> incoming/%s", root.name, entry.name, dest.name)
-            except OSError:
-                continue
+        except (ValueError, OSError, RuntimeError) as exc:
+            log.warning("Skipping unavailable watched folder %r: %s", folder, exc)
 
 
 # ------------------------------------------------------------------- shell ----
@@ -1415,7 +1436,7 @@ async def startup():
     THUMBS.mkdir(mode=0o775, exist_ok=True)
     PENDING.mkdir(mode=0o775, exist_ok=True)
     RESOLVED.mkdir(mode=0o775, exist_ok=True)
-    if not CONFIG_PATH.exists():
+    if not os.path.lexists(CONFIG_PATH):
         save_config(json.loads(json.dumps(DEFAULT_CONFIG)))
         log.info("seeded default config at %s", CONFIG_PATH)
     cutoff = time.time() - 30 * 86400
